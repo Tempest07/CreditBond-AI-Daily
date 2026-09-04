@@ -130,18 +130,41 @@ def add_derived_features(df: pd.DataFrame) -> pd.DataFrame:
 
     tenors = ["1年", "3年", "5年", "7年", "10年", "20年"]
     treasury_by_tenor = {tenor: next((c for c in numeric_cols if "国债" in c and tenor in c), None) for tenor in tenors}
-    credit_by_tenor = {
-        tenor: next((c for c in numeric_cols if "中短期票据" in c and "AAA" in c and tenor in c), None)
-        for tenor in tenors
-    }
 
-    for tenor in tenors:
+    def credit_curve_by_tenor(rating: str) -> dict[str, str | None]:
+        marker = f"({rating})"
+        return {
+            tenor: next(
+                (
+                    col
+                    for col in numeric_cols
+                    if "中短期票据" in col
+                    and marker in str(col).replace("＋", "+")
+                    and tenor in col
+                ),
+                None,
+            )
+            for tenor in tenors
+        }
+
+    aaa_by_tenor = credit_curve_by_tenor("AAA")
+    aaa_plus_by_tenor = credit_curve_by_tenor("AAA+")
+
+    for tenor in ["1年", "3年", "5年", "7年", "10年"]:
         treasury_col = treasury_by_tenor.get(tenor)
-        credit_col = credit_by_tenor.get(tenor)
+        credit_col = aaa_by_tenor.get(tenor)
         if treasury_col and credit_col:
             out[f"AAA信用利差_{tenor}"] = out[credit_col] - out[treasury_col]
 
-    for label, cols in [("国债", treasury_by_tenor), ("AAA", credit_by_tenor)]:
+    aaa_plus_twenty = aaa_plus_by_tenor.get("20年")
+    treasury_twenty = treasury_by_tenor.get("20年")
+    if aaa_plus_twenty and treasury_twenty:
+        out["AAA+信用利差_20年"] = out[aaa_plus_twenty] - out[treasury_twenty]
+        # Legacy checkpoints still request this internal column name. Future
+        # training excludes it when the accurately named AAA+ feature exists.
+        out["AAA信用利差_20年"] = out["AAA+信用利差_20年"]
+
+    for label, cols in [("国债", treasury_by_tenor), ("AAA", aaa_by_tenor)]:
         one = cols.get("1年")
         three = cols.get("3年")
         five = cols.get("5年")
@@ -155,6 +178,30 @@ def add_derived_features(df: pd.DataFrame) -> pd.DataFrame:
             out[f"{label}期限利差_10年减1年"] = out[ten] - out[one]
         if one and twenty:
             out[f"{label}期限利差_20年减1年"] = out[twenty] - out[one]
+
+    aaa_plus_one = aaa_plus_by_tenor.get("1年")
+    if aaa_plus_one and aaa_plus_twenty:
+        out["AAA+期限利差_20年减1年"] = out[aaa_plus_twenty] - out[aaa_plus_one]
+
+    aaa_one = aaa_by_tenor.get("1年")
+    if aaa_one and aaa_plus_twenty:
+        # Compatibility only for the currently deployed checkpoints. This is
+        # the historical mixed-rating formula and is excluded from future
+        # default training once the corrected AAA+ slope is available.
+        out["AAA期限利差_20年减1年"] = out[aaa_plus_twenty] - out[aaa_one]
+
+    # AAA+ 1Y is fetched only as the denominator of the corrected 20Y slope.
+    # Do not silently expand the model schema with its raw level and dynamics.
+    if aaa_plus_one:
+        aux_base = _safe_feature_name(aaa_plus_one)
+        auxiliary_cols = [
+            aaa_plus_one,
+            f"{aux_base}_变动_1日",
+            f"{aux_base}_变动_5日",
+            f"{aux_base}_变动_20日",
+            f"{aux_base}_波动_20日",
+        ]
+        out = out.drop(columns=auxiliary_cols, errors="ignore")
 
     return out.replace([np.inf, -np.inf], np.nan).ffill().dropna(how="any")
 
@@ -326,6 +373,8 @@ def resolve_feature_columns(
     excluded = {"date", "label_end_date", "future_yield_change", "label"}
     if exclude_target_feature:
         excluded.add(target_col)
+    if "AAA+信用利差_20年" in df.columns:
+        excluded.update({"AAA信用利差_20年", "AAA期限利差_20年减1年"})
     feature_cols = []
     for col in df.columns:
         if col in excluded:

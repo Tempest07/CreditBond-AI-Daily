@@ -596,12 +596,9 @@ def build_market_snapshot(features: pd.DataFrame, predictions: list[dict]) -> di
         },
         {
             "label": "20年",
-            "credit_candidates": [
-                "中债中短期票据到期收益率(AAA):20年",
-                "中债中短期票据到期收益率(AAA+):20年",
-            ],
+            "credit_candidates": ["中债中短期票据到期收益率(AAA+):20年"],
             "treasury_candidates": ["中债国债到期收益率:20年"],
-            "note": "DM收益率曲线函数中AAA曲线暂不返回20年，当前20年继续使用AAA+口径",
+            "note": "预测对象：AAA+中短期票据20年",
         },
     ]
     tenors = []

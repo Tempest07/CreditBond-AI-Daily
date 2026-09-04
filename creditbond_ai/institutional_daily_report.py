@@ -493,7 +493,7 @@ def write_institutional_daily_html(
     <section class="report-section"><div class="section-title"><div><span>昨日复盘</span><h2>昨日信号是否兑现，以及为什么</h2></div><p>每天用新到数据检验上一期信号，区分方向兑现、主判断兑现但偏向未兑现，以及方向错误。</p></div>{_reflection_table(report)}</section>
     <section class="report-section"><div class="section-title"><div><span>模型治理</span><h2>表现、漂移与重训监控</h2></div><p>主模型不会因单日结果自动替换；候选模型先旁路观察，积累足够样本后再人工批准。</p></div>{_governance_section(report)}</section>
     <section class="report-section"><div class="section-title"><div><span>模型附录</span><h2>本期各模型的名称、概率与历史检验</h2></div><p>{_e(model_family)}；每个期限由三个神经网络结果形成集成判断。</p></div><p class="divergence-note"><strong>模型一致性：</strong>{_e(divergence_text)}</p>{_model_table(report)}</section>
-    <section class="report-section"><div class="section-title"><div><span>方法与边界</span><h2>如何阅读这份报告</h2></div></div><div class="method-grid"><div><h3>方向口径</h3><p>“看多”表示模型倾向收益率下行、债券价格受益；“看空”表示模型担心收益率上行、债券价格承压；“震荡”表示当前方向优势不足。展示口径允许出现“震荡偏多/偏空”，严格口径仍按概率与相对优势门槛过滤。</p></div><div><h3>数据口径</h3><p>信用债曲线、国债曲线及宏观金融指标来自 DM 数据库。3年、5年、10年使用 AAA 中短期票据曲线；20年因 AAA 口径缺少对应期限，沿用 AAA+ 20年曲线，并在图表来源中明确标注。</p></div></div></section>
+    <section class="report-section"><div class="section-title"><div><span>方法与边界</span><h2>如何阅读这份报告</h2></div></div><div class="method-grid"><div><h3>方向口径</h3><p>“看多”表示模型倾向收益率下行、债券价格受益；“看空”表示模型担心收益率上行、债券价格承压；“震荡”表示当前方向优势不足。展示口径允许出现“震荡偏多/偏空”，严格口径仍按概率与相对优势门槛过滤。</p></div><div><h3>数据口径</h3><p>信用债曲线、国债曲线及宏观金融指标来自 DM 数据库。3年、5年、10年的预测对象为 AAA 中短期票据曲线；20年的预测对象为 AAA+ 中短期票据20年曲线。</p></div></div></section>
   </main>
   <footer><strong>重要说明：</strong>本报告由信用债 AI 研究框架自动生成，仅供研究与决策辅助，不构成投资建议或交易指令。模型结果存在误差、数据修订、市场制度变化及突发事件风险，实际决策仍需结合资金面、供给、信用事件、流动性和组合约束。</footer>
 </div>
