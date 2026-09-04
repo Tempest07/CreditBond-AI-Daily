@@ -16,6 +16,7 @@ from .dictionary import create_data_dictionary, validate_data_dictionary
 from .dm_coverage import run_dm_coverage_report
 from .dm_curve_audit import run_curve_history_audit
 from .dm_api import (
+    DEFAULT_FALLBACK_RELEASE_LAG_DAYS,
     check_dm_environment,
     credentials_help,
     edb_raw_to_point_in_time_wide,
@@ -406,8 +407,10 @@ def build_parser() -> argparse.ArgumentParser:
     dm_wide.add_argument("--freq", default="B")
     dm_wide.add_argument("--start-date", default=None)
     dm_wide.add_argument("--end-date", default=None)
-    dm_wide.add_argument("--fallback-release-lag-days", type=int, default=10)
+    dm_wide.add_argument("--fallback-release-lag-days", type=int, default=DEFAULT_FALLBACK_RELEASE_LAG_DAYS)
     dm_wide.add_argument("--model-ready-max-missing-ratio", type=float, default=0.2)
+    dm_wide.add_argument("--release-ledger", default=None)
+    dm_wide.add_argument("--availability-ledger-out", default=None)
 
     train = sub.add_parser("train", help="Train and backtest one neural model.")
     add_experiment_args(train)
@@ -463,8 +466,9 @@ def build_parser() -> argparse.ArgumentParser:
     daily.add_argument("--start-date", default=None)
     daily.add_argument("--end-date", default=None)
     daily.add_argument("--freq", default="B")
-    daily.add_argument("--fallback-release-lag-days", type=int, default=10)
+    daily.add_argument("--fallback-release-lag-days", type=int, default=DEFAULT_FALLBACK_RELEASE_LAG_DAYS)
     daily.add_argument("--model-ready-max-missing-ratio", type=float, default=0.2)
+    daily.add_argument("--release-ledger", default="configs/dm_checkpoint_release_ledger.csv")
     daily.add_argument("--no-derived-features", action="store_true")
     daily.add_argument("--skip-fetch", action="store_true")
     daily.add_argument("--full-refresh", action="store_true")
@@ -783,6 +787,8 @@ def main(argv: list[str] | None = None) -> int:
             end_date=args.end_date,
             fallback_release_lag_days=args.fallback_release_lag_days,
             model_ready_max_missing_ratio=args.model_ready_max_missing_ratio,
+            release_ledger_path=args.release_ledger,
+            availability_ledger_path=args.availability_ledger_out,
         )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
@@ -963,6 +969,7 @@ def main(argv: list[str] | None = None) -> int:
             reflection_neutral_bp=args.reflection_neutral_bp,
             model_governance=not args.no_model_governance,
             governance_horizons=tuple(parse_int_list(args.governance_horizons, [1, 5, 20])),
+            release_ledger_path=args.release_ledger,
         )
         print(json.dumps(
             {

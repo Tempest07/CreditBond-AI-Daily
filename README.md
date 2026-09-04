@@ -57,14 +57,17 @@ python -m creditbond_ai.cli predict --model-dir models/demo --data data/demo_cre
 - 单模型多种子版：同一 TCN 架构使用三个随机种子集成。
 
 两版各含四个期限、每期限三个模型；概率不混合。邮件正文采用单模型多种子版，并同时附两版 PDF。
+
 ## 主线数据流程：DM API 全接管
 
 后续日常使用不再依赖 Wind 手工导出 CSV。标准流程是：
 
-1. 用 DM API 按配置表批量拉取指标原始数据。
-2. 用 `publish_time` 或保守滞后规则生成防穿越宽表。
-3. 生成模型就绪表和增强特征。
-4. 运行自动研究流水线或最新预测。
+1. 用 DM API 按配置表批量拉取指标原始数据，并把每次观察写入 SQLite 版本台账。
+2. 按中国时区、07:56 截止时间、`publish_time` 或缺失时20日保守滞后生成防穿越宽表；只向前填充。
+3. 生成业务日增强特征，再按四条核心曲线共同估值日形成唯一标准特征表，并检查全部12条入模曲线日历完整。
+4. 多模型版和单模型多种子版读取同一个标准特征文件分别预测、分别成报；输入门禁不通过时停止邮件。
+
+标准链版本为 `dm-canonical-pit-v1`。过滤前中间表是 `dm_features_business_latest.csv`，实际预测文件是 `dm_features_latest.csv`。当前checkpoint兼容发布台账为 `configs/dm_checkpoint_release_ledger.csv`；它用于复现训练口径，不代表真实历史 first-seen。
 
 已接入的 DM EDB 示例：
 

@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import re
 import html
+import shutil
+import hashlib
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date
@@ -13,16 +15,19 @@ import numpy as np
 import pandas as pd
 
 from .data import prepare_wide_data, read_csv_auto
+from .canonical_features import FEATURE_SPEC_VERSION, build_canonical_feature_table
 from .dm_api import (
+    DEFAULT_FALLBACK_RELEASE_LAG_DAYS,
     curve_data_to_edb_like_raw,
     edb_raw_to_point_in_time_wide,
     fetch_bond_yield_curve_data,
     fetch_edb_indicator_data,
-    parse_dm_datetime,
+    parse_dm_china_datetime,
 )
 from .daily_reflection import update_daily_reflection_journal
 from .model_governance import update_model_governance
 from .model_editions import edition_identity
+from .observation_ledger import ledger_is_empty, record_observations
 from .predict import predict_latest
 
 
@@ -34,7 +39,11 @@ class DailyUpdatePaths:
     wide_path: Path
     dictionary_path: Path
     model_ready_path: Path
+    business_features_path: Path
     features_path: Path
+    canonical_audit_path: Path
+    availability_ledger_path: Path
+    observation_ledger_path: Path
     signal_ledger_path: Path
     signal_evaluation_ledger_path: Path
     model_governance_report_path: Path
@@ -55,6 +64,14 @@ def _safe_name(value: str) -> str:
     return re.sub(r"_+", "_", text).strip("_") or "model"
 
 
+def _file_sha256(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _cell_text(value) -> str:
     if value is None or pd.isna(value):
         return ""
@@ -72,6 +89,7 @@ def _canonical_dm_columns(df: pd.DataFrame) -> pd.DataFrame:
         "publish_time": {"publish_time", "publishTime"},
         "data_source": {"data_source", "dataSource"},
         "statistical_frequency": {"statistical_frequency", "statisticalFrequency"},
+        "first_seen_time": {"first_seen_time", "firstSeenTime"},
     }
     mapping = {}
     for col in df.columns:
@@ -104,7 +122,7 @@ def _existing_max_data_date(path: Path) -> str | None:
         return None
     if "data_date" not in existing.columns or existing.empty:
         return None
-    parsed = parse_dm_datetime(existing["data_date"]).dropna()
+    parsed = parse_dm_china_datetime(existing["data_date"]).dropna()
     if parsed.empty:
         return None
     return parsed.max().date().isoformat()
@@ -117,14 +135,22 @@ def _merge_and_save_raw(
     replace_existing: bool = False,
 ) -> int:
     frames = []
+    observed_at = pd.Timestamp.now(tz="Asia/Shanghai").tz_localize(None).strftime("%Y-%m-%d %H:%M:%S")
     if existing_path.exists() and not replace_existing:
         existing = _canonical_dm_columns(pd.read_csv(existing_path, encoding="utf-8-sig"))
         existing["_merge_source_order"] = 0
+        if "first_seen_time" not in existing.columns:
+            existing["first_seen_time"] = ""
         frames.append(existing)
     if not new_data.empty:
         frame = _canonical_dm_columns(new_data.copy())
         if alias:
             frame["alias"] = alias
+        if "first_seen_time" not in frame.columns:
+            frame["first_seen_time"] = observed_at
+        else:
+            empty_first_seen = frame["first_seen_time"].isna() | frame["first_seen_time"].astype(str).str.strip().eq("")
+            frame.loc[empty_first_seen, "first_seen_time"] = observed_at
         frame["_merge_source_order"] = 1
         frames.append(frame)
     if not frames:
@@ -134,9 +160,13 @@ def _merge_and_save_raw(
     combined = pd.concat(frames, ignore_index=True, sort=False)
     combined = _canonical_dm_columns(combined)
     if "data_date" in combined.columns:
-        combined["_data_date_parsed"] = parse_dm_datetime(combined["data_date"])
+        combined["_data_date_parsed"] = parse_dm_china_datetime(combined["data_date"]).dt.normalize()
+        combined["data_date"] = combined["_data_date_parsed"].dt.strftime("%Y-%m-%d")
     else:
         combined["_data_date_parsed"] = pd.NaT
+    if "publish_time" in combined.columns:
+        parsed_publish = parse_dm_china_datetime(combined["publish_time"])
+        combined["publish_time"] = parsed_publish.dt.strftime("%Y-%m-%d %H:%M:%S").fillna("")
     subset = [col for col in ["indicator_id", "_data_date_parsed"] if col in combined.columns]
     if subset:
         combined = combined.sort_values(subset + ["_merge_source_order"]).drop_duplicates(subset=subset, keep="last")
@@ -187,9 +217,33 @@ def fetch_dm_raw_incremental(
     overlap_days: int = 15,
     base_url: str | None = None,
     timeout: int = 30,
+    observation_ledger_path: str | Path | None = None,
 ) -> list[dict]:
     raw_dir = Path(raw_dir)
     raw_dir.mkdir(parents=True, exist_ok=True)
+    source_by_id = {
+        str(row["indicator_id"]).strip(): ("curve_func" if _is_curve_source(_row_source(row)) else "edb")
+        for _, row in config.iterrows()
+    }
+    bootstrap_batch = False
+    if observation_ledger_path and ledger_is_empty(observation_ledger_path):
+        existing_files = sorted(raw_dir.glob("*.csv"))
+        if existing_files:
+            observed_at = pd.Timestamp.now(tz="Asia/Shanghai").tz_localize(None).strftime("%Y-%m-%d %H:%M:%S")
+            for path in existing_files:
+                existing = _canonical_dm_columns(pd.read_csv(path, encoding="utf-8-sig"))
+                if existing.empty or "indicator_id" not in existing.columns:
+                    continue
+                indicator_id = str(existing["indicator_id"].dropna().iloc[0]).strip()
+                record_observations(
+                    existing,
+                    observation_ledger_path,
+                    source_kind=source_by_id.get(indicator_id, "edb"),
+                    observed_at=observed_at,
+                    observation_state="bootstrap_assumed",
+                )
+        else:
+            bootstrap_batch = True
     rows = []
     curve_rows = []
     for _, row in config.iterrows():
@@ -232,6 +286,14 @@ def fetch_dm_raw_incremental(
             base_url=base_url,
             timeout=timeout,
         )
+        if observation_ledger_path:
+            record_observations(
+                _canonical_dm_columns(data.copy()),
+                observation_ledger_path,
+                source_kind="edb",
+                observed_at=pd.Timestamp.now(tz="Asia/Shanghai").tz_localize(None).strftime("%Y-%m-%d %H:%M:%S"),
+                observation_state="bootstrap_assumed" if bootstrap_batch else "prospective",
+            )
         total_rows = _merge_and_save_raw(output_file, data, alias=alias, replace_existing=not incremental)
         rows.append(
             {
@@ -276,6 +338,14 @@ def fetch_dm_raw_incremental(
                         curve_term=item["curve_term"],
                         frequency=item["frequency"],
                     )
+                    if observation_ledger_path:
+                        record_observations(
+                            _canonical_dm_columns(raw_like.copy()),
+                            observation_ledger_path,
+                            source_kind="curve_func",
+                            observed_at=pd.Timestamp.now(tz="Asia/Shanghai").tz_localize(None).strftime("%Y-%m-%d %H:%M:%S"),
+                            observation_state="bootstrap_assumed" if bootstrap_batch else "prospective",
+                        )
                     total_rows = _merge_and_save_raw(
                         item["output_file"],
                         raw_like,
@@ -319,7 +389,11 @@ def build_daily_paths(
         wide_path=processed / "dm_wide_latest.csv",
         dictionary_path=processed / "dm_dictionary_latest.csv",
         model_ready_path=processed / "dm_model_ready_latest.csv",
+        business_features_path=processed / "dm_features_business_latest.csv",
         features_path=processed / "dm_features_latest.csv",
+        canonical_audit_path=processed / "dm_features_canonical_audit.json",
+        availability_ledger_path=processed / "dm_availability_ledger.csv",
+        observation_ledger_path=processed / "dm_observation_versions.sqlite",
         signal_ledger_path=reports / "daily_signal_reflection_ledger.csv",
         signal_evaluation_ledger_path=reports / "daily_signal_multi_horizon_evaluations.csv",
         model_governance_report_path=reports / "model_governance_report.json",
@@ -2802,7 +2876,7 @@ def run_daily_dm_update(
     start_date: str | None = None,
     end_date: str | None = None,
     freq: str = "B",
-    fallback_release_lag_days: int = 10,
+    fallback_release_lag_days: int = DEFAULT_FALLBACK_RELEASE_LAG_DAYS,
     model_ready_max_missing_ratio: float = 0.2,
     derive_features: bool = True,
     skip_fetch: bool = False,
@@ -2818,6 +2892,7 @@ def run_daily_dm_update(
     reflection_neutral_bp: float = 1.0,
     model_governance: bool = True,
     governance_horizons: tuple[int, ...] = (1, 5, 20),
+    release_ledger_path: str | Path | None = "configs/dm_checkpoint_release_ledger.csv",
 ) -> dict:
     end_date = end_date or date.today().isoformat()
     paths = build_daily_paths(out_dir, raw_dir=raw_dir, processed_dir=processed_dir, report_dir=report_dir)
@@ -2837,6 +2912,7 @@ def run_daily_dm_update(
             overlap_days=overlap_days,
             base_url=base_url,
             timeout=timeout,
+            observation_ledger_path=paths.observation_ledger_path,
         )
 
     wide_report = edb_raw_to_point_in_time_wide(
@@ -2849,14 +2925,26 @@ def run_daily_dm_update(
         end_date=end_date,
         fallback_release_lag_days=fallback_release_lag_days,
         model_ready_max_missing_ratio=model_ready_max_missing_ratio,
+        release_ledger_path=release_ledger_path,
+        availability_ledger_path=paths.availability_ledger_path,
+        observation_ledger_path=paths.observation_ledger_path,
     )
-    features = prepare_wide_data(
+    business_features = prepare_wide_data(
         input_path=paths.model_ready_path,
-        output_path=paths.features_path,
+        output_path=paths.business_features_path,
         freq=freq,
         fill="ffill",
         derive_features=derive_features,
     )
+    features, canonical_report = build_canonical_feature_table(
+        business_features,
+        raw_dir=paths.raw_dir,
+        output_path=paths.features_path,
+        audit_path=paths.canonical_audit_path,
+        fallback_release_lag_days=fallback_release_lag_days,
+    )
+    curve_available_alias = paths.processed_dir / "dm_features_curve_available_latest.csv"
+    shutil.copyfile(paths.features_path, curve_available_alias)
 
     prediction_rows = []
     for model_dir in find_model_dirs(model_dirs, models_root=models_root):
@@ -2901,6 +2989,15 @@ def run_daily_dm_update(
         "dictionary_path": str(paths.dictionary_path),
         "model_ready_path": str(paths.model_ready_path),
         "features_path": str(paths.features_path),
+        "business_features_path": str(paths.business_features_path),
+        "canonical_audit_path": str(paths.canonical_audit_path),
+        "availability_ledger_path": str(paths.availability_ledger_path),
+        "observation_ledger_path": str(paths.observation_ledger_path),
+        "feature_spec_version": FEATURE_SPEC_VERSION,
+        "features_sha256": _file_sha256(paths.features_path),
+        "latest60_dates_sha256": hashlib.sha256(
+            "\n".join(pd.to_datetime(features["date"].iloc[-60:]).dt.strftime("%Y-%m-%d")).encode("utf-8")
+        ).hexdigest(),
         "signal_ledger_path": str(paths.signal_ledger_path),
         "signal_evaluation_ledger_path": str(paths.signal_evaluation_ledger_path),
         "model_governance_report_path": str(paths.model_governance_report_path),
@@ -2909,6 +3006,7 @@ def run_daily_dm_update(
         "html_report_path": str(paths.html_report_path),
         "fetch": fetch_rows,
         "wide_report": wide_report,
+        "canonical_report": canonical_report,
         "features_shape": list(features.shape),
         "data_start": pd.to_datetime(features["date"]).min().strftime("%Y-%m-%d") if not features.empty else "",
         "data_end": pd.to_datetime(features["date"]).max().strftime("%Y-%m-%d") if not features.empty else "",

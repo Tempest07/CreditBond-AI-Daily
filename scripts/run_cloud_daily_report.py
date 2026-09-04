@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import subprocess
@@ -8,11 +9,17 @@ import sys
 from datetime import date
 from pathlib import Path
 
+import numpy as np
+
 from trading_day import is_trading_day, load_holidays, previous_trading_day
 
 
 ROOT = Path(__file__).absolute().parents[1]
 REQUIRED_TENORS = ("3年", "5年", "10年", "20年")
+
+
+def normalize_model_path(value: str | Path) -> str:
+    return str(value).replace("\\", "/").strip().rstrip("/").lower()
 
 
 def configure_console_encoding() -> None:
@@ -36,6 +43,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-fetch", action="store_true")
     parser.add_argument("--skip-email", action="store_true")
     parser.add_argument("--dry-run-email", action="store_true")
+    parser.add_argument("--canonical-golden", default="configs/canonical_input_golden_2026-09-03.csv")
     return parser.parse_args()
 
 
@@ -58,6 +66,24 @@ def load_production_models(manifest_path: str | Path) -> tuple[dict, list[dict]]
         seen_keys.add(key)
         if len(model_dirs) != 12 or len(set(model_dirs)) != 12:
             raise ValueError(f"{edition.get('display_name')} 必须包含 12 个不重复模型。")
+        target_groups = {
+            target: [item for item in model_dirs if f"curve_2020_{target}_h5" in item]
+            for target in ("AAA3Y", "AAA5Y", "AAA10Y", "AAAp20Y")
+        }
+        if any(len(items) != 3 for items in target_groups.values()):
+            raise ValueError(f"{edition.get('display_name')} 必须为四个期限各配置 3 个成员。")
+        if key == "multi_model":
+            for target, items in target_groups.items():
+                architectures = {Path(item).name for item in items}
+                if architectures != {"gru", "tcn", "transformer"}:
+                    raise ValueError(f"多模型版 {target} 必须由 GRU、TCN、Transformer 组成。")
+        if key == "single_model_multi_seed":
+            for target, items in target_groups.items():
+                if {Path(item).name for item in items} != {"tcn"}:
+                    raise ValueError(f"单模型多种子版 {target} 必须全部使用 TCN。")
+                seeds = {next((part for part in Path(item).parts if part.startswith("new_tcn_seed")), "") for item in items}
+                if seeds != {"new_tcn_seed2025", "new_tcn_seed2026", "new_tcn_seed2027"}:
+                    raise ValueError(f"单模型多种子版 {target} 的三个随机种子不完整。")
         for model_dir in model_dirs:
             resolved = ROOT / model_dir
             for filename in required_files:
@@ -76,10 +102,19 @@ def run(cmd: list[str]) -> None:
     subprocess.run(cmd, cwd=ROOT, check=True)
 
 
+def file_sha256(path: str | Path) -> str:
+    digest = hashlib.sha256()
+    with Path(path).open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def validate_report_has_model_data(
     json_report: Path,
     expected_model_count: int,
     expected_edition: str,
+    expected_model_dirs: list[str],
 ) -> None:
     report = json.loads(json_report.read_text(encoding="utf-8"))
     tenors = {
@@ -95,17 +130,48 @@ def validate_report_has_model_data(
         if not tenor.get("available"):
             issues.append(f"{label} 期限没有可用收益率曲线数据。")
         ensemble = tenor.get("ensemble_prediction") or {}
-        if int(ensemble.get("model_count") or 0) <= 0:
-            issues.append(f"{label} 期限没有可用模型预测结果。")
+        if int(ensemble.get("model_count") or 0) != 3:
+            issues.append(f"{label} 期限的集成成员数不是 3。")
 
     ok_predictions = [item for item in report.get("predictions", []) if item.get("ok")]
     if not ok_predictions:
         issues.append("全部模型预测均失败。")
     if len(ok_predictions) != expected_model_count:
         issues.append(f"有效模型数为 {len(ok_predictions)}，预期为 {expected_model_count}。")
+    actual_model_dirs = {normalize_model_path(item.get("model_dir", "")) for item in ok_predictions}
+    if actual_model_dirs != {normalize_model_path(item) for item in expected_model_dirs}:
+        issues.append("日报模型路径集合与生产清单不一致。")
     actual_edition = (report.get("model_edition") or {}).get("key")
     if actual_edition != expected_edition:
         issues.append(f"日报模型版本为 {actual_edition}，生产清单要求 {expected_edition}。")
+    prediction_by_path = {
+        normalize_model_path(item.get("model_dir", "")): item.get("result", {})
+        for item in ok_predictions
+    }
+    prediction_dates = {str(item.get("result", {}).get("prediction_date", "")) for item in ok_predictions}
+    if len(prediction_dates) != 1:
+        issues.append("同一版本的成员预测日期不一致。")
+    for label, tenor in tenors.items():
+        ensemble = tenor.get("ensemble_prediction") or {}
+        member_paths = [normalize_model_path(item) for item in ensemble.get("model_dirs", [])]
+        member_results = [prediction_by_path.get(item) for item in member_paths]
+        if any(item is None for item in member_results):
+            issues.append(f"{label} 集成引用了本版以外的模型。")
+            continue
+        probability_keys = list((ensemble.get("probabilities") or {}).keys())
+        if len(probability_keys) != 3:
+            issues.append(f"{label} 集成概率不是三分类。")
+            continue
+        expected_probabilities = np.mean(
+            [[float(item["probabilities"][key]) for key in probability_keys] for item in member_results],
+            axis=0,
+        )
+        actual_probabilities = np.asarray(
+            [float(ensemble["probabilities"][key]) for key in probability_keys],
+            dtype=float,
+        )
+        if float(np.max(np.abs(expected_probabilities - actual_probabilities))) > 1e-12:
+            issues.append(f"{label} 集成概率不是本版三个成员的等权均值。")
 
     if not issues:
         print(f"日报数据校验通过：{len(ok_predictions)} 个模型预测可用，四个期限曲线均可用。")
@@ -145,6 +211,7 @@ def main() -> int:
     production_manifest, editions = load_production_models(args.production_models)
     out_dir = Path(args.out_dir)
     artifacts = []
+    canonical_hashes: list[str] = []
     for index, edition in enumerate(editions):
         model_dirs = [str(item) for item in edition["models"]]
         report_dir = out_dir / str(edition["report_dir"])
@@ -168,6 +235,10 @@ def main() -> int:
             data_end.isoformat(),
             "--model-ready-max-missing-ratio",
             "0.2",
+            "--fallback-release-lag-days",
+            "20",
+            "--release-ledger",
+            "configs/dm_checkpoint_release_ledger.csv",
             "--device",
             args.device,
             "--timeout",
@@ -186,7 +257,30 @@ def main() -> int:
             json_report,
             expected_model_count=len(model_dirs),
             expected_edition=str(edition["key"]),
+            expected_model_dirs=model_dirs,
         )
+        canonical_path = out_dir / "processed" / "dm_features_latest.csv"
+        report_payload = json.loads(json_report.read_text(encoding="utf-8"))
+        if Path(report_payload.get("features_path", "")) != canonical_path:
+            raise RuntimeError(f"日报没有读取标准输入：{report_payload.get('features_path')}")
+        canonical_hashes.append(file_sha256(canonical_path))
+        if index == 0:
+            run(
+                [
+                    sys.executable,
+                    "scripts/validate_canonical_input.py",
+                    "--canonical",
+                    str(canonical_path),
+                    "--reference",
+                    args.canonical_golden,
+                    "--production-models",
+                    args.production_models,
+                    "--device",
+                    args.device,
+                    "--out",
+                    str(out_dir / "processed" / "canonical_input_gate.json"),
+                ]
+            )
         run(
             [
                 sys.executable,
@@ -208,6 +302,9 @@ def main() -> int:
                 "pdf": pdf_path,
             }
         )
+
+    if len(set(canonical_hashes)) != 1:
+        raise RuntimeError("两个并行版本使用的标准输入文件不一致。")
 
     primary_key = str(production_manifest.get("email_primary"))
     primary = next((item for item in artifacts if item["key"] == primary_key), None)

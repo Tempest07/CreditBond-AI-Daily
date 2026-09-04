@@ -40,6 +40,8 @@ for ($EditionIndex = 0; $EditionIndex -lt $ProductionEditions.Count; $EditionInd
         '--out-dir', $OutDir,
         '--report-dir', (Join-Path $OutDir ([string]$Edition.report_dir)),
         '--model-ready-max-missing-ratio', $ModelReadyMaxMissingRatio,
+        '--fallback-release-lag-days', '20',
+        '--release-ledger', 'configs\dm_checkpoint_release_ledger.csv',
         '--device', $Device,
         '--timeout', $Timeout
     )

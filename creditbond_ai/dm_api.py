@@ -386,7 +386,17 @@ def parse_dm_datetime(values: pd.Series) -> pd.Series:
         parsed.loc[sec_mask] = pd.to_datetime(numeric.loc[sec_mask], unit="s", errors="coerce")
     text_mask = parsed.isna()
     if text_mask.any():
-        parsed.loc[text_mask] = pd.to_datetime(values.loc[text_mask], format="mixed", errors="coerce")
+        def parse_text_value(value):
+            timestamp = pd.to_datetime(value, errors="coerce")
+            if pd.isna(timestamp):
+                return pd.NaT
+            timestamp = pd.Timestamp(timestamp)
+            if timestamp.tzinfo is not None:
+                timestamp = timestamp.tz_convert("Asia/Shanghai").tz_localize(None)
+            return timestamp
+
+        text_parsed = values.loc[text_mask].map(parse_text_value)
+        parsed.loc[text_mask] = pd.to_datetime(text_parsed, errors="coerce")
     return parsed
 
 
@@ -415,14 +425,29 @@ def parse_dm_china_datetime(values: pd.Series) -> pd.Series:
         )
     text_mask = parsed.isna()
     if text_mask.any():
-        parsed.loc[text_mask] = pd.to_datetime(values.loc[text_mask], format="mixed", errors="coerce")
+        def parse_text_value(value):
+            timestamp = pd.to_datetime(value, errors="coerce")
+            if pd.isna(timestamp):
+                return pd.NaT
+            timestamp = pd.Timestamp(timestamp)
+            if timestamp.tzinfo is not None:
+                timestamp = timestamp.tz_convert("Asia/Shanghai").tz_localize(None)
+            return timestamp
+
+        text_parsed = values.loc[text_mask].map(parse_text_value)
+        parsed.loc[text_mask] = pd.to_datetime(text_parsed, errors="coerce")
     return parsed
+
+
+DEFAULT_FALLBACK_RELEASE_LAG_DAYS = 20
+MODEL_CUTOFF_HOUR = 7
+MODEL_CUTOFF_MINUTE = 56
 
 
 def _next_model_available_business_day(
     value: pd.Timestamp,
-    cutoff_hour: int = 7,
-    cutoff_minute: int = 56,
+    cutoff_hour: int = MODEL_CUTOFF_HOUR,
+    cutoff_minute: int = MODEL_CUTOFF_MINUTE,
 ) -> pd.Timestamp:
     """Map a publication timestamp to the first business-day model run that can see it."""
     if pd.isna(value):
@@ -457,6 +482,117 @@ def read_edb_raw(input_path: str | Path, pattern: str = "*.csv") -> pd.DataFrame
     return raw
 
 
+def _apply_release_ledger(raw: pd.DataFrame, release_ledger_path: str | Path | None) -> tuple[pd.DataFrame, int]:
+    if not release_ledger_path:
+        raw = raw.copy()
+        raw["release_record_source"] = raw.get("release_record_source", "dm_raw")
+        return raw, 0
+    path = Path(release_ledger_path)
+    if not path.exists():
+        raise FileNotFoundError(f"历史发布台账不存在：{path}")
+    ledger = pd.read_csv(path, encoding="utf-8-sig")
+    ledger = ledger.rename(columns=_canonical_column_map(ledger.columns))
+    required = {"indicator_id", "data_date", "data_value"}
+    missing = sorted(required - set(ledger.columns))
+    if missing:
+        raise ValueError(f"历史发布台账缺少必要列：{missing}")
+    ledger = ledger.copy()
+    ledger["data_date"] = parse_dm_china_datetime(ledger["data_date"])
+    ledger["data_value"] = pd.to_numeric(ledger["data_value"], errors="coerce")
+    if "publish_time" in ledger.columns:
+        ledger["publish_time"] = parse_dm_china_datetime(ledger["publish_time"])
+    else:
+        ledger["publish_time"] = pd.NaT
+    ledger = ledger.dropna(subset=["indicator_id", "data_date", "data_value"])
+    ledger["release_record_source"] = "checkpoint_compatibility_ledger"
+    ledger["source_file"] = path.name
+
+    working = raw.copy()
+    working["release_record_source"] = working.get("release_record_source", "dm_raw")
+    working["_release_key"] = (
+        working["indicator_id"].astype(str).str.strip()
+        + "|"
+        + working["data_date"].dt.strftime("%Y-%m-%d")
+    )
+    ledger["_release_key"] = (
+        ledger["indicator_id"].astype(str).str.strip()
+        + "|"
+        + ledger["data_date"].dt.strftime("%Y-%m-%d")
+    )
+    ledger = ledger.sort_values(["indicator_id", "data_date"]).drop_duplicates("_release_key", keep="last")
+    working = working[~working["_release_key"].isin(set(ledger["_release_key"]))]
+    combined = pd.concat([working, ledger], ignore_index=True, sort=False)
+    combined = combined.drop(columns=["_release_key"])
+    return combined, int(len(ledger))
+
+
+def _apply_observation_versions(
+    raw: pd.DataFrame,
+    observation_ledger_path: str | Path | None,
+) -> tuple[pd.DataFrame, int]:
+    if not observation_ledger_path:
+        return raw, 0
+    from .observation_ledger import load_observation_versions
+
+    versions = load_observation_versions(observation_ledger_path)
+    if versions.empty:
+        return raw, 0
+    versions = versions.rename(columns=_canonical_column_map(versions.columns)).copy()
+    versions["data_date"] = parse_dm_china_datetime(versions["data_date"])
+    versions["data_value"] = pd.to_numeric(versions["data_value"], errors="coerce")
+    versions["publish_time"] = parse_dm_china_datetime(versions["publish_time"])
+    versions["first_seen_time"] = parse_dm_china_datetime(versions["first_seen_time"])
+    versions["release_record_source"] = "observation_version_ledger"
+    versions["source_file"] = Path(observation_ledger_path).name
+    versions = versions.dropna(subset=["indicator_id", "data_date", "data_value"])
+    if versions.empty:
+        return raw, 0
+
+    working = raw.copy()
+    working["_observation_key"] = (
+        working["indicator_id"].astype(str).str.strip()
+        + "|"
+        + working["data_date"].dt.strftime("%Y-%m-%d")
+    )
+    versions["_observation_key"] = (
+        versions["indicator_id"].astype(str).str.strip()
+        + "|"
+        + versions["data_date"].dt.strftime("%Y-%m-%d")
+    )
+    release_sources = (
+        working["release_record_source"]
+        if "release_record_source" in working.columns
+        else pd.Series("", index=working.index)
+    )
+    keep_checkpoint = release_sources.eq("checkpoint_compatibility_ledger")
+    checkpoint_keys = set(working.loc[keep_checkpoint, "_observation_key"])
+    version_states = (
+        versions["observation_state"]
+        if "observation_state" in versions.columns
+        else pd.Series("", index=versions.index)
+    )
+    versions = versions[
+        ~versions["_observation_key"].isin(checkpoint_keys) | version_states.eq("prospective")
+    ].copy()
+    version_keys = set(versions["_observation_key"])
+    working = working[~working["_observation_key"].isin(version_keys) | keep_checkpoint]
+    combined = pd.concat([working, versions], ignore_index=True, sort=False)
+
+    combined["_publish_key"] = combined["publish_time"].dt.strftime("%Y-%m-%d %H:%M:%S").fillna("")
+    combined["_value_key"] = pd.to_numeric(combined["data_value"], errors="coerce").map(
+        lambda value: format(float(value), ".17g") if not pd.isna(value) else ""
+    )
+    combined["_source_priority"] = (
+        combined.get("release_record_source", "").eq("checkpoint_compatibility_ledger").astype(int)
+    )
+    combined = (
+        combined.sort_values(["_observation_key", "_source_priority"], ascending=[True, False])
+        .drop_duplicates(["_observation_key", "_publish_key", "_value_key"], keep="first")
+        .drop(columns=["_observation_key", "_publish_key", "_value_key", "_source_priority"])
+    )
+    return combined, int(len(versions))
+
+
 def _safe_indicator_col(indicator_id: str, indicator_name: str | None, used: set[str]) -> str:
     base = str(indicator_name or indicator_id).strip()
     for bad in ["/", "\\", "*", "?", "\"", "<", ">", "|", "\n", "\r", "\t"]:
@@ -480,8 +616,11 @@ def edb_raw_to_point_in_time_wide(
     freq: str = "B",
     start_date: str | None = None,
     end_date: str | None = None,
-    fallback_release_lag_days: int = 10,
+    fallback_release_lag_days: int = DEFAULT_FALLBACK_RELEASE_LAG_DAYS,
     model_ready_max_missing_ratio: float = 0.2,
+    release_ledger_path: str | Path | None = None,
+    availability_ledger_path: str | Path | None = None,
+    observation_ledger_path: str | Path | None = None,
 ) -> dict:
     raw = read_edb_raw(input_path, pattern=pattern)
     # DM function endpoints can return China-local dates/times as epoch values.
@@ -493,12 +632,56 @@ def edb_raw_to_point_in_time_wide(
         raw["publish_time"] = parse_dm_china_datetime(raw["publish_time"])
     else:
         raw["publish_time"] = pd.NaT
+    raw, release_ledger_rows = _apply_release_ledger(raw, release_ledger_path)
+    raw, observation_version_rows = _apply_observation_versions(raw, observation_ledger_path)
     fallback_publish = raw["data_date"] + pd.to_timedelta(fallback_release_lag_days, unit="D")
-    available_timestamp = raw["publish_time"].fillna(fallback_publish)
+    release_or_fallback = raw["publish_time"].fillna(fallback_publish)
+    if "first_seen_time" in raw.columns:
+        first_seen = parse_dm_china_datetime(raw["first_seen_time"])
+    else:
+        first_seen = pd.Series(pd.NaT, index=raw.index, dtype="datetime64[ns]")
+    observation_states = (
+        raw["observation_state"]
+        if "observation_state" in raw.columns
+        else pd.Series("", index=raw.index)
+    )
+    prospective = observation_states.eq("prospective")
+    available_timestamp = release_or_fallback.copy()
+    later_first_seen = prospective & first_seen.notna() & (first_seen > available_timestamp)
+    available_timestamp.loc[later_first_seen] = first_seen.loc[later_first_seen]
+    raw["fallback_used"] = raw["publish_time"].isna()
+    raw["available_timestamp"] = available_timestamp
     raw["available_date"] = available_timestamp.map(_next_model_available_business_day)
     raw = raw.dropna(subset=["indicator_id", "data_date", "data_value", "available_date"]).copy()
     if raw.empty:
         raise ValueError("EDB原始数据清洗后为空。")
+
+    if availability_ledger_path:
+        availability_ledger_path = Path(availability_ledger_path)
+        availability_ledger_path.parent.mkdir(parents=True, exist_ok=True)
+        ledger_columns = [
+            column
+            for column in [
+                "indicator_id",
+                "indicator_name",
+                "alias",
+                "data_date",
+                "data_value",
+                "publish_time",
+                "fallback_used",
+                "available_timestamp",
+                "available_date",
+                "first_seen_time",
+                "last_seen_time",
+                "payload_sha256",
+                "observation_state",
+                "release_record_source",
+                "source_file",
+            ]
+            if column in raw.columns
+        ]
+        availability = raw[ledger_columns].sort_values(["indicator_id", "data_date"]).reset_index(drop=True)
+        availability.to_csv(availability_ledger_path, index=False, encoding="utf-8-sig")
 
     min_date = pd.Timestamp(start_date) if start_date else raw["available_date"].min()
     max_date = pd.Timestamp(end_date) if end_date else raw["available_date"].max()
@@ -508,18 +691,25 @@ def edb_raw_to_point_in_time_wide(
     dictionary_rows = []
     used_cols = {"date"}
     for indicator_id, part in raw.groupby("indicator_id", sort=False):
-        part = part.sort_values(["available_date", "data_date"]).drop_duplicates("available_date", keep="last")
+        part = (
+            part.sort_values(["available_date", "available_timestamp", "data_date"])
+            .drop_duplicates(["available_date", "data_date", "data_value"], keep="last")
+            .reset_index(drop=True)
+        )
         indicator_name = part["indicator_name"].dropna().iloc[-1] if "indicator_name" in part.columns and part["indicator_name"].notna().any() else str(indicator_id)
         alias = part["alias"].dropna().iloc[-1] if "alias" in part.columns and part["alias"].notna().any() else ""
         output_col = _safe_indicator_col(str(indicator_id), str(alias or indicator_name), used_cols)
-        sub = part[["available_date", "data_value"]].rename(columns={"available_date": "_available_date", "data_value": output_col})
-        wide = pd.merge_asof(
-            wide.sort_values("date"),
-            sub.sort_values("_available_date"),
-            left_on="date",
-            right_on="_available_date",
-            direction="backward",
-        ).drop(columns=["_available_date"])
+        state: dict[pd.Timestamp, float] = {}
+        values: list[float] = []
+        event_index = 0
+        events = list(part.itertuples(index=False))
+        for model_date in wide["date"]:
+            while event_index < len(events) and pd.Timestamp(events[event_index].available_date) <= pd.Timestamp(model_date):
+                event = events[event_index]
+                state[pd.Timestamp(event.data_date).normalize()] = float(event.data_value)
+                event_index += 1
+            values.append(state[max(state)] if state else np.nan)
+        wide[output_col] = values
         dictionary_rows.append(
             {
                 "列名": output_col,
@@ -577,6 +767,12 @@ def edb_raw_to_point_in_time_wide(
         "数据字典": str(dictionary_path) if dictionary_path else "",
         "日期范围": [wide["date"].min().strftime("%Y-%m-%d"), wide["date"].max().strftime("%Y-%m-%d")],
         "存在publish_time缺失": bool(raw["publish_time"].isna().any()),
+        "fallback_release_lag_days": int(fallback_release_lag_days),
+        "历史发布台账": str(release_ledger_path) if release_ledger_path else "",
+        "历史发布台账覆盖行数": release_ledger_rows,
+        "可用性台账": str(availability_ledger_path) if availability_ledger_path else "",
+        "观察版本台账": str(observation_ledger_path) if observation_ledger_path else "",
+        "观察版本行数": observation_version_rows,
     }
 
 
