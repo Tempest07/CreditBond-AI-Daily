@@ -1,0 +1,58 @@
+{
+  "classification_report": {
+    "看空": {
+      "precision": 0.2602739726027397,
+      "recall": 0.37254901960784315,
+      "f1-score": 0.3064516129032258,
+      "support": 51.0
+    },
+    "看多": {
+      "precision": 0.13286713286713286,
+      "recall": 0.5428571428571428,
+      "f1-score": 0.21348314606741572,
+      "support": 35.0
+    },
+    "震荡": {
+      "precision": 0.8810810810810811,
+      "recall": 0.5174603174603175,
+      "f1-score": 0.652,
+      "support": 315.0
+    },
+    "accuracy": 0.5012468827930174,
+    "macro avg": {
+      "precision": 0.42474072885031794,
+      "recall": 0.47762215997510116,
+      "f1-score": 0.3906449196568806,
+      "support": 401.0
+    },
+    "weighted avg": {
+      "precision": 0.7368201067172815,
+      "recall": 0.5012468827930175,
+      "f1-score": 0.5697779111481897,
+      "support": 401.0
+    }
+  },
+  "confusion_matrix": [
+    [
+      19,
+      15,
+      17
+    ],
+    [
+      11,
+      19,
+      5
+    ],
+    [
+      43,
+      109,
+      163
+    ]
+  ],
+  "backtest": {
+    "total_return_proxy": 0.1006560000000001,
+    "mean_active_return_proxy": 0.0004660000000000004,
+    "active_signal_ratio": 0.5386533665835411,
+    "positive_active_ratio": 0.625
+  }
+}

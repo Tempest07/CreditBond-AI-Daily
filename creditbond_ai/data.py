@@ -270,23 +270,38 @@ def add_labels(
     target_col: str,
     horizon: int,
     theta_quantile: float,
+    theta_mask: np.ndarray | pd.Series | None = None,
+    theta_value: float | None = None,
 ) -> tuple[pd.DataFrame, float]:
     if target_col not in df.columns:
         raise ValueError(f"Target column '{target_col}' not found.")
     if horizon < 1:
         raise ValueError("horizon must be >= 1")
-    if not 0 < theta_quantile < 1:
+    if theta_value is None and not 0 < theta_quantile < 1:
         raise ValueError("theta_quantile must be between 0 and 1")
+    if theta_value is not None and (not np.isfinite(theta_value) or theta_value < 0):
+        raise ValueError("theta_value must be a finite non-negative number")
 
     labeled = df.copy()
     labeled[target_col] = pd.to_numeric(labeled[target_col], errors="coerce")
     labeled["future_yield_change"] = labeled[target_col].shift(-horizon) - labeled[target_col]
-    labeled = labeled.dropna(subset=[target_col, "future_yield_change"]).copy()
+    labeled["label_end_date"] = labeled["date"].shift(-horizon)
+    labeled = labeled.dropna(subset=[target_col, "future_yield_change", "label_end_date"]).copy()
 
     changes = labeled["future_yield_change"].astype(float)
-    theta = float(changes.abs().quantile(theta_quantile))
-    if not np.isfinite(theta):
-        raise ValueError("Could not compute label threshold.")
+    if theta_value is None:
+        if theta_mask is not None:
+            theta_mask = pd.Series(theta_mask, index=labeled.index).astype(bool)
+            theta_sample = changes.loc[theta_mask]
+        else:
+            theta_sample = changes
+        if theta_sample.empty:
+            raise ValueError("Could not compute label threshold from an empty theta sample.")
+        theta = float(theta_sample.abs().quantile(theta_quantile))
+        if not np.isfinite(theta):
+            raise ValueError("Could not compute label threshold.")
+    else:
+        theta = float(theta_value)
 
     labeled["label"] = np.select(
         [changes > theta, changes < -theta],
@@ -308,7 +323,7 @@ def resolve_feature_columns(
             raise ValueError(f"Requested feature columns not found: {missing}")
         return requested
 
-    excluded = {"date", "future_yield_change", "label"}
+    excluded = {"date", "label_end_date", "future_yield_change", "label"}
     if exclude_target_feature:
         excluded.add(target_col)
     feature_cols = []
@@ -386,6 +401,7 @@ def build_windowed_dataset(
     horizon: int,
     window: int,
     theta_quantile: float = 0.6,
+    theta_value: float | None = None,
     train_end: str | None = None,
     val_end: str | None = None,
     train_ratio: float = 0.7,
@@ -398,18 +414,42 @@ def build_windowed_dataset(
     raw = raw.replace([np.inf, -np.inf], np.nan).ffill().dropna(how="any")
     if derive_features:
         raw = add_derived_features(raw)
-    labeled, theta = add_labels(raw, target_col=target_col, horizon=horizon, theta_quantile=theta_quantile)
-    features = resolve_feature_columns(labeled, target_col, feature_cols, exclude_target_feature)
-
-    train_row_mask, _, _ = split_masks(
-        labeled["date"],
-        train_end=train_end,
-        val_end=val_end,
-        train_ratio=train_ratio,
-        val_ratio=val_ratio,
+    labeled_preview, _ = add_labels(
+        raw,
+        target_col=target_col,
+        horizon=horizon,
+        theta_quantile=theta_quantile,
+        theta_value=theta_value,
     )
+
+    if train_end or val_end:
+        if not train_end or not val_end:
+            raise ValueError("train_end and val_end must be provided together.")
+        train_end_ts = pd.Timestamp(train_end)
+        val_end_ts = pd.Timestamp(val_end)
+        preview_dates = pd.to_datetime(labeled_preview["date"])
+        preview_label_end = pd.to_datetime(labeled_preview["label_end_date"])
+        train_row_mask = np.asarray((preview_dates <= train_end_ts) & (preview_label_end <= train_end_ts))
+    else:
+        train_row_mask, _, _ = split_masks(
+            labeled_preview["date"],
+            train_end=train_end,
+            val_end=val_end,
+            train_ratio=train_ratio,
+            val_ratio=val_ratio,
+        )
     if int(train_row_mask.sum()) < window + 5:
         raise ValueError("Training period is too short for the requested window.")
+
+    labeled, theta = add_labels(
+        raw,
+        target_col=target_col,
+        horizon=horizon,
+        theta_quantile=theta_quantile,
+        theta_mask=train_row_mask,
+        theta_value=theta_value,
+    )
+    features = resolve_feature_columns(labeled, target_col, feature_cols, exclude_target_feature)
 
     X_rows = labeled[features].astype(float).replace([np.inf, -np.inf], np.nan).ffill().bfill()
     scaler = StandardScaler()
@@ -423,13 +463,24 @@ def build_windowed_dataset(
         future_changes=labeled["future_yield_change"].to_numpy(dtype=np.float64),
         window=window,
     )
-    train_mask, val_mask, test_mask = split_masks(
-        pd.Series(pd.to_datetime(dates_all)),
-        train_end=train_end,
-        val_end=val_end,
-        train_ratio=train_ratio,
-        val_ratio=val_ratio,
-    )
+    if train_end or val_end:
+        if not train_end or not val_end:
+            raise ValueError("train_end and val_end must be provided together.")
+        train_end_ts = pd.Timestamp(train_end)
+        val_end_ts = pd.Timestamp(val_end)
+        signal_dates = pd.Series(pd.to_datetime(dates_all))
+        label_end_all = pd.Series(pd.to_datetime(labeled["label_end_date"].dt.strftime("%Y-%m-%d").to_numpy()[window - 1 :]))
+        train_mask = np.asarray((signal_dates <= train_end_ts) & (label_end_all <= train_end_ts))
+        val_mask = np.asarray((signal_dates > train_end_ts) & (signal_dates <= val_end_ts) & (label_end_all <= val_end_ts))
+        test_mask = np.asarray(signal_dates > val_end_ts)
+    else:
+        train_mask, val_mask, test_mask = split_masks(
+            pd.Series(pd.to_datetime(dates_all)),
+            train_end=train_end,
+            val_end=val_end,
+            train_ratio=train_ratio,
+            val_ratio=val_ratio,
+        )
     if min(int(train_mask.sum()), int(val_mask.sum()), int(test_mask.sum())) == 0:
         raise ValueError("Train/validation/test split produced an empty split.")
 

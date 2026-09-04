@@ -1,4 +1,4 @@
-﻿name: Daily CreditBond AI Report
+name: Daily CreditBond AI Report
 
 on:
   workflow_dispatch:
@@ -70,8 +70,10 @@ jobs:
         with:
           name: creditbond-ai-daily-report
           path: |
-            data/dm_daily_master_curve_2020/reports/daily_dm_update_report.html
-            data/dm_daily_master_curve_2020/reports/daily_dm_update_report.json
+            data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.html
+            data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.json
+            data/dm_daily_master_curve_2020/reports_single_model_multi_seed/daily_dm_update_report.html
+            data/dm_daily_master_curve_2020/reports_single_model_multi_seed/daily_dm_update_report.json
             output/daily_reports/*.pdf
             output/site/**
 

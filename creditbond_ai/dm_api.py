@@ -386,7 +386,7 @@ def parse_dm_datetime(values: pd.Series) -> pd.Series:
         parsed.loc[sec_mask] = pd.to_datetime(numeric.loc[sec_mask], unit="s", errors="coerce")
     text_mask = parsed.isna()
     if text_mask.any():
-        parsed.loc[text_mask] = pd.to_datetime(values.loc[text_mask], errors="coerce")
+        parsed.loc[text_mask] = pd.to_datetime(values.loc[text_mask], format="mixed", errors="coerce")
     return parsed
 
 
@@ -415,8 +415,24 @@ def parse_dm_china_datetime(values: pd.Series) -> pd.Series:
         )
     text_mask = parsed.isna()
     if text_mask.any():
-        parsed.loc[text_mask] = pd.to_datetime(values.loc[text_mask], errors="coerce")
+        parsed.loc[text_mask] = pd.to_datetime(values.loc[text_mask], format="mixed", errors="coerce")
     return parsed
+
+
+def _next_model_available_business_day(
+    value: pd.Timestamp,
+    cutoff_hour: int = 7,
+    cutoff_minute: int = 56,
+) -> pd.Timestamp:
+    """Map a publication timestamp to the first business-day model run that can see it."""
+    if pd.isna(value):
+        return pd.NaT
+    day = value.normalize()
+    if day.dayofweek >= 5:
+        return (day + pd.offsets.BDay(1)).normalize()
+    if (value.hour, value.minute) > (cutoff_hour, cutoff_minute):
+        return (day + pd.offsets.BDay(1)).normalize()
+    return day
 
 
 def read_edb_raw(input_path: str | Path, pattern: str = "*.csv") -> pd.DataFrame:
@@ -468,14 +484,18 @@ def edb_raw_to_point_in_time_wide(
     model_ready_max_missing_ratio: float = 0.2,
 ) -> dict:
     raw = read_edb_raw(input_path, pattern=pattern)
-    raw["data_date"] = parse_dm_datetime(raw["data_date"])
+    # DM function endpoints can return China-local dates/times as epoch values.
+    # Parse both the observation date and publication timestamp on the same
+    # Asia/Shanghai wall-clock basis so their calendar semantics stay intact.
+    raw["data_date"] = parse_dm_china_datetime(raw["data_date"])
     raw["data_value"] = pd.to_numeric(raw["data_value"], errors="coerce")
     if "publish_time" in raw.columns:
-        raw["publish_time"] = parse_dm_datetime(raw["publish_time"])
+        raw["publish_time"] = parse_dm_china_datetime(raw["publish_time"])
     else:
         raw["publish_time"] = pd.NaT
     fallback_publish = raw["data_date"] + pd.to_timedelta(fallback_release_lag_days, unit="D")
-    raw["available_date"] = raw["publish_time"].fillna(fallback_publish).dt.normalize()
+    available_timestamp = raw["publish_time"].fillna(fallback_publish)
+    raw["available_date"] = available_timestamp.map(_next_model_available_business_day)
     raw = raw.dropna(subset=["indicator_id", "data_date", "data_value", "available_date"]).copy()
     if raw.empty:
         raise ValueError("EDB原始数据清洗后为空。")

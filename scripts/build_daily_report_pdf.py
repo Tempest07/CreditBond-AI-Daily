@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from daily_report_utils import ROOT, report_date, resolve_path
@@ -136,6 +137,7 @@ def render_pdf_with_browser(html_report: Path, out_path: Path) -> Path:
         raise RuntimeError("找不到 Chrome 或 Edge，无法把完整 HTML 日报渲染为 PDF。")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="creditbond_ai_pdf_") as tmp:
         tmp_dir = Path(tmp)
         print_html = tmp_dir / "daily_report_print.html"
@@ -160,8 +162,19 @@ def render_pdf_with_browser(html_report: Path, out_path: Path) -> Path:
                 "HTML 转 PDF 失败："
                 + (result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}")
             )
-
-    if not out_path.exists() or out_path.stat().st_size < 10_000:
+        deadline = time.monotonic() + 15
+        previous_size = -1
+        stable_checks = 0
+        while time.monotonic() < deadline:
+            if out_path.exists():
+                size = out_path.stat().st_size
+                has_pdf_header = size >= 5 and out_path.read_bytes()[:5] == b"%PDF-"
+                stable_checks = stable_checks + 1 if size == previous_size else 0
+                if size >= 10_000 and has_pdf_header and stable_checks >= 2:
+                    break
+                previous_size = size
+            time.sleep(0.25)
+    if not out_path.exists() or out_path.stat().st_size < 10_000 or out_path.read_bytes()[:5] != b"%PDF-":
         raise RuntimeError(f"PDF 未正常生成或文件过小：{out_path}")
     return out_path
 

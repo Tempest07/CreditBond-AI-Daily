@@ -55,6 +55,7 @@ def add_experiment_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--horizon", type=int, default=5)
     parser.add_argument("--window", type=int, default=60)
     parser.add_argument("--theta-quantile", type=float, default=0.6)
+    parser.add_argument("--theta-value", type=float, default=None, help="Optional fixed absolute label threshold in target-yield units.")
     parser.add_argument("--train-end", default=None)
     parser.add_argument("--val-end", default=None)
     parser.add_argument("--train-ratio", type=float, default=0.7)
@@ -86,6 +87,7 @@ def build_dataset_from_args(args: argparse.Namespace):
         horizon=args.horizon,
         window=args.window,
         theta_quantile=args.theta_quantile,
+        theta_value=args.theta_value,
         train_end=args.train_end,
         val_end=args.val_end,
         train_ratio=args.train_ratio,
@@ -145,6 +147,18 @@ def parse_model_list(value: str) -> list[str]:
     if invalid:
         raise ValueError(f"Unsupported models: {invalid}")
     return requested_models
+
+
+def parse_int_list(value: str, default: list[int] | None = None) -> list[int]:
+    if value is None or str(value).strip() == "":
+        return list(default or [])
+    result: list[int] = []
+    for item in str(value).split(","):
+        item = item.strip()
+        if not item:
+            continue
+        result.append(int(item))
+    return result
 
 
 def run_model_comparison(
@@ -461,6 +475,10 @@ def build_parser() -> argparse.ArgumentParser:
     daily.add_argument("--base-url", default=None)
     daily.add_argument("--timeout", type=int, default=30)
     daily.add_argument("--strict-predictions", action="store_true")
+    daily.add_argument("--no-signal-reflection", action="store_true", help="关闭每日信号留痕和次日复盘。")
+    daily.add_argument("--reflection-neutral-bp", type=float, default=1.0, help="次日收益率变化绝对值不超过该 bp 时按震荡评价。")
+    daily.add_argument("--no-model-governance", action="store_true", help="关闭多周期复盘、漂移监控和重训建议。")
+    daily.add_argument("--governance-horizons", default="1,5,20", help="多周期复盘交易日列表，例如 1,5,20。")
 
     position_bt = sub.add_parser("position-backtest", help="Backtest a simple tenor-level position rule from saved model test predictions.")
     position_bt.add_argument("--features", required=True)
@@ -941,6 +959,10 @@ def main(argv: list[str] | None = None) -> int:
             base_url=args.base_url,
             timeout=args.timeout,
             strict_predictions=args.strict_predictions,
+            signal_reflection=not args.no_signal_reflection,
+            reflection_neutral_bp=args.reflection_neutral_bp,
+            model_governance=not args.no_model_governance,
+            governance_horizons=tuple(parse_int_list(args.governance_horizons, [1, 5, 20])),
         )
         print(json.dumps(
             {
@@ -951,6 +973,8 @@ def main(argv: list[str] | None = None) -> int:
                 "HTML报告": report["html_report_path"],
                 "Markdown报告": report["markdown_report_path"],
                 "JSON报告": report["json_report_path"],
+                "模型治理JSON": report.get("model_governance_report_path", ""),
+                "多周期复盘明细": report.get("signal_evaluation_ledger_path", ""),
             },
             ensure_ascii=False,
             indent=2,

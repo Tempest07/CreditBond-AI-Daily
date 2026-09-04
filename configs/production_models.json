@@ -1,0 +1,47 @@
+{
+  "schema_version": 2,
+  "mode": "parallel",
+  "activated_on": "2026-09-04",
+  "email_primary": "single_model_multi_seed",
+  "description": "多模型版与单模型多种子版并行测试；分别预测、分别成报，不混合概率。",
+  "editions": [
+    {
+      "key": "multi_model",
+      "display_name": "多模型版",
+      "report_dir": "reports_multi_model",
+      "models": [
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA3Y_h5/01_full_features/gru",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA3Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA3Y_h5/01_full_features/transformer",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA5Y_h5/01_full_features/gru",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA5Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA5Y_h5/01_full_features/transformer",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA10Y_h5/01_full_features/gru",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA10Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA10Y_h5/01_full_features/transformer",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAAp20Y_h5/01_full_features/gru",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAAp20Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAAp20Y_h5/01_full_features/transformer"
+      ]
+    },
+    {
+      "key": "single_model_multi_seed",
+      "display_name": "单模型多种子版",
+      "report_dir": "reports_single_model_multi_seed",
+      "models": [
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2025/curve_2020_AAA3Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2026/curve_2020_AAA3Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2027/curve_2020_AAA3Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2025/curve_2020_AAA5Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2026/curve_2020_AAA5Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2027/curve_2020_AAA5Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2025/curve_2020_AAA10Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2026/curve_2020_AAA10Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2027/curve_2020_AAA10Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2025/curve_2020_AAAp20Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2026/curve_2020_AAAp20Y_h5/01_full_features/tcn",
+        "models/retraining_2017_comparison/extended_2017/new_tcn_seed2027/curve_2020_AAAp20Y_h5/01_full_features/tcn"
+      ]
+    }
+  ]
+}

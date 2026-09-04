@@ -20,6 +20,9 @@ from .dm_api import (
     fetch_edb_indicator_data,
     parse_dm_datetime,
 )
+from .daily_reflection import update_daily_reflection_journal
+from .model_governance import update_model_governance
+from .model_editions import edition_identity
 from .predict import predict_latest
 
 
@@ -32,6 +35,9 @@ class DailyUpdatePaths:
     dictionary_path: Path
     model_ready_path: Path
     features_path: Path
+    signal_ledger_path: Path
+    signal_evaluation_ledger_path: Path
+    model_governance_report_path: Path
     json_report_path: Path
     markdown_report_path: Path
     html_report_path: Path
@@ -314,6 +320,9 @@ def build_daily_paths(
         dictionary_path=processed / "dm_dictionary_latest.csv",
         model_ready_path=processed / "dm_model_ready_latest.csv",
         features_path=processed / "dm_features_latest.csv",
+        signal_ledger_path=reports / "daily_signal_reflection_ledger.csv",
+        signal_evaluation_ledger_path=reports / "daily_signal_multi_horizon_evaluations.csv",
+        model_governance_report_path=reports / "model_governance_report.json",
         json_report_path=reports / "daily_dm_update_report.json",
         markdown_report_path=reports / "daily_dm_update_report.md",
         html_report_path=reports / "daily_dm_update_report.html",
@@ -363,11 +372,17 @@ def _average_probabilities(predictions: list[dict]) -> dict[str, float]:
     }
 
 
-DAILY_SIGNAL_PROB_THRESHOLD = 0.45
-DAILY_SIGNAL_MARGIN_VS_RANGE = 0.03
-DAILY_DISPLAY_TILT_THRESHOLD = 0.40
-DAILY_DISPLAY_STRONG_THRESHOLD = 0.60
+DAILY_SIGNAL_PROB_THRESHOLD = 0.55
+DAILY_SIGNAL_MARGIN_VS_RANGE = 0.05
+DAILY_DISPLAY_TILT_THRESHOLD = 0.50
+DAILY_DISPLAY_STRONG_THRESHOLD = 0.65
 LABELS_CN_DISPLAY = ["看空", "看多", "震荡"]
+CORE_CURVE_FRESHNESS_COLUMNS = [
+    "中债中短期票据到期收益率(AAA):3年",
+    "中债中短期票据到期收益率(AAA):5年",
+    "中债中短期票据到期收益率(AAA):10年",
+    "中债中短期票据到期收益率(AAA+):20年",
+]
 
 
 def _prob_vector(result: dict) -> np.ndarray:
@@ -632,6 +647,66 @@ def build_market_snapshot(features: pd.DataFrame, predictions: list[dict]) -> di
     }
 
 
+def audit_curve_freshness(dictionary_path: str | Path, features: pd.DataFrame) -> dict:
+    if features.empty or "date" not in features.columns:
+        return {"status": "unknown", "plain": "暂无特征数据，无法检查曲线新鲜度。"}
+    feature_end = pd.to_datetime(features["date"], errors="coerce").max()
+    if pd.isna(feature_end):
+        return {"status": "unknown", "plain": "特征表日期无法解析，无法检查曲线新鲜度。"}
+    path = Path(dictionary_path)
+    if not path.exists():
+        return {
+            "status": "unknown",
+            "plain": "缺少数据字典，无法检查曲线新鲜度。",
+            "feature_end": feature_end.strftime("%Y-%m-%d"),
+        }
+    try:
+        dictionary = read_csv_auto(path)
+    except Exception as exc:
+        return {
+            "status": "unknown",
+            "plain": f"数据字典读取失败，无法检查曲线新鲜度：{exc}",
+            "feature_end": feature_end.strftime("%Y-%m-%d"),
+        }
+    if "列名" not in dictionary.columns or "最晚可用日" not in dictionary.columns:
+        return {
+            "status": "unknown",
+            "plain": "数据字典缺少最晚可用日字段，无法检查曲线新鲜度。",
+            "feature_end": feature_end.strftime("%Y-%m-%d"),
+        }
+    rows = dictionary[dictionary["列名"].astype(str).isin(CORE_CURVE_FRESHNESS_COLUMNS)].copy()
+    if rows.empty:
+        return {
+            "status": "unknown",
+            "plain": "数据字典没有找到核心信用曲线字段，无法检查曲线新鲜度。",
+            "feature_end": feature_end.strftime("%Y-%m-%d"),
+        }
+    rows["_latest_available"] = pd.to_datetime(rows["最晚可用日"], errors="coerce")
+    latest_available = rows["_latest_available"].max()
+    if pd.isna(latest_available):
+        return {
+            "status": "unknown",
+            "plain": "核心信用曲线最晚可用日无法解析。",
+            "feature_end": feature_end.strftime("%Y-%m-%d"),
+        }
+    stale_days = int((feature_end.normalize() - latest_available.normalize()).days)
+    status = "ok" if stale_days <= 3 else "stale"
+    plain = (
+        f"核心信用曲线最晚可用日为{latest_available.strftime('%Y-%m-%d')}，"
+        f"特征表结束日为{feature_end.strftime('%Y-%m-%d')}，相差{stale_days}天。"
+    )
+    if status == "stale":
+        plain += " 当前结果可能包含前值填充的空转日期，正式使用前应先刷新DM数据或改用真实曲线可用日过滤。"
+    return {
+        "status": status,
+        "plain": plain,
+        "feature_end": feature_end.strftime("%Y-%m-%d"),
+        "latest_curve_available": latest_available.strftime("%Y-%m-%d"),
+        "stale_days": stale_days,
+        "checked_columns": rows["列名"].astype(str).tolist(),
+    }
+
+
 def _tenor_ensemble_items(report: dict) -> list[dict]:
     tenors = (report.get("market_snapshot") or {}).get("tenors", []) or []
     items = []
@@ -821,12 +896,18 @@ def _probability_rows(probabilities: dict[str, float]) -> str:
     color_class = {"看空": "bar-bearish", "看多": "bar-bullish", "震荡": "bar-range"}
     rows = []
     for label in ["看空", "看多", "震荡"]:
-        value = float(probabilities.get(label, 0.0))
+        raw_value = float(probabilities.get(label, 0.0))
+        if not np.isfinite(raw_value):
+            raw_value = 0.0
+        value = float(np.clip(raw_value, 0.0, 1.0))
+        value_percent = value * 100.0
         rows.append(
             f"""
             <div class="prob-row">
               <div class="prob-label">{html.escape(label)}</div>
-              <div class="prob-track"><div class="prob-fill {color_class[label]}" style="width: {_pct(value)}"></div></div>
+              <div class="prob-track" role="progressbar" aria-label="{html.escape(label)}概率" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{value_percent:.1f}">
+                <div class="prob-fill {color_class[label]}" style="width: {_pct(value)}"></div>
+              </div>
               <div class="prob-value">{_pct(value)}</div>
             </div>
             """
@@ -839,6 +920,12 @@ def _fmt_bp(value: float | None) -> str:
         return "暂无"
     sign = "+" if value > 0 else ""
     return f"{sign}{value:.1f} bp"
+
+
+def _bp_value_class(value: float | None) -> str:
+    if value is None or not np.isfinite(value) or abs(float(value)) < 1e-12:
+        return "value-flat"
+    return "value-up" if float(value) > 0 else "value-down"
 
 
 def _fmt_pct_value(value: float | None) -> str:
@@ -935,9 +1022,11 @@ def _daily_model_name(item: dict, index: int) -> str:
     parts = _target_display_parts(target)
     architecture = _architecture_label(item.get("model_dir", ""))
     feature_set = _feature_set_label(item.get("model_dir", ""))
+    seed_match = re.search(r"seed(\d{4,})", str(item.get("model_dir", "")).lower())
+    seed_suffix = f" · 随机种子{seed_match.group(1)}" if seed_match else ""
     if target:
-        return f"{parts['tenor']} {parts['rating']} - {architecture}（{feature_set}）"
-    return f"模型 {index} - {_architecture_label(item.get('model_dir', ''))}"
+        return f"{parts['tenor']} {parts['rating']} - {architecture}（{feature_set}）{seed_suffix}"
+    return f"模型 {index} - {_architecture_label(item.get('model_dir', ''))}{seed_suffix}"
 
 
 def _daily_model_meta(item: dict) -> str:
@@ -953,7 +1042,7 @@ def _daily_model_meta(item: dict) -> str:
     return "；".join(pieces)
 
 
-def _sparkline(points: list[dict], color: str = "#2f6f9f") -> str:
+def _sparkline(points: list[dict], color: str = "#175cd3", series_label: str = "信用债收益率") -> str:
     if len(points) < 2:
         return '<div class="spark-empty">暂无足够数据</div>'
     values = np.asarray([float(item["value"]) for item in points], dtype=float)
@@ -994,9 +1083,14 @@ def _sparkline(points: list[dict], color: str = "#2f6f9f") -> str:
     last_y = y_pos(float(values[-1]))
     first_date = html.escape(str(points[0]["date"]))
     last_date = html.escape(str(points[-1]["date"]))
+    chart_description = html.escape(
+        f"{series_label}近20个观测日走势，从{points[0]['date']}的{values[0]:.4f}%"
+        f"变至{points[-1]['date']}的{values[-1]:.4f}%，区间最低{min_v:.4f}%，最高{max_v:.4f}%。"
+    )
     return f"""
     <div class="spark-wrap">
-      <svg viewBox="0 0 {width} {height}" role="img" aria-label="近20日走势">
+      <svg viewBox="0 0 {width} {height}" role="img" aria-label="{chart_description}" focusable="false">
+        <desc>{chart_description}</desc>
         <text x="{pad_l}" y="12" font-size="10.5" fill="#607286">收益率(%)</text>
         {''.join(grid)}
         <line x1="{pad_l}" y1="{pad_t}" x2="{pad_l}" y2="{height - pad_b}" stroke="#cfd8df" stroke-width="1" />
@@ -1015,7 +1109,8 @@ def _term_blocks(report: dict) -> str:
     summary = _signal_summary(report)
     blocks = []
     for tenor in market.get("tenors", []):
-        label = html.escape(str(tenor.get("label", "")))
+        raw_label = str(tenor.get("label", ""))
+        label = html.escape(raw_label)
         if not tenor.get("available"):
             blocks.append(
                 f"""
@@ -1034,8 +1129,13 @@ def _term_blocks(report: dict) -> str:
             direction_text = str(ensemble.get("direction_prediction", ""))
             tone = _tone_from_prediction(pred_text)
             model_count = int(ensemble.get("model_count", 0))
+            ensemble_dirs = [str(item).lower() for item in ensemble.get("model_dirs", [])]
+            if ensemble_dirs and all("curve_available_seed" in item and "tcn" in item for item in ensemble_dirs):
+                ensemble_basis = f"{model_count}个随机种子平均"
+            else:
+                ensemble_basis = f"{model_count}个模型平均"
             pred_note = (
-                f"40/60展示信号：{pred_text}（{model_count}个模型平均）；"
+                f"展示信号：{pred_text}（{ensemble_basis}）；"
                 f"严格阈值后信号：{strict_text}；方向候选：{direction_text}。"
                 f"{_threshold_note(ensemble)}"
             )
@@ -1053,7 +1153,7 @@ def _term_blocks(report: dict) -> str:
             direction_text = str(threshold.get("direction_prediction", ""))
             tone = _tone_from_prediction(pred_text)
             pred_note = (
-                f"40/60展示信号：{pred_text}；"
+                f"展示信号：{pred_text}；"
                 f"严格阈值后信号：{strict_text}；方向候选：{direction_text}。"
                 f"{_threshold_note(threshold)}"
             )
@@ -1076,12 +1176,12 @@ def _term_blocks(report: dict) -> str:
                 <span class="pill {tone}">{html.escape(pred_text or "观察")}</span>
               </div>
               <p class="muted date-line">数据日期：{html.escape(str(tenor.get("latest_date", "")))}</p>
-              {_sparkline(tenor.get("yield_points", []), "#2f6f9f")}
+              {_sparkline(tenor.get("yield_points", []), "#175cd3", f"{raw_label}信用债收益率")}
               <div class="term-metrics">
                 <div><span>最新收益率</span><strong>{_fmt_pct_value(tenor.get("latest_yield"))}</strong></div>
-                <div><span>1日变化</span><strong>{_fmt_bp(tenor.get("change_1d_bp"))}</strong></div>
-                <div><span>5日变化</span><strong>{_fmt_bp(tenor.get("change_5d_bp"))}</strong></div>
-                <div><span>20日变化</span><strong>{_fmt_bp(tenor.get("change_20d_bp"))}</strong></div>
+                <div><span>1日变化</span><strong class="{_bp_value_class(tenor.get('change_1d_bp'))}">{_fmt_bp(tenor.get("change_1d_bp"))}</strong></div>
+                <div><span>5日变化</span><strong class="{_bp_value_class(tenor.get('change_5d_bp'))}">{_fmt_bp(tenor.get("change_5d_bp"))}</strong></div>
+                <div><span>20日变化</span><strong class="{_bp_value_class(tenor.get('change_20d_bp'))}">{_fmt_bp(tenor.get("change_20d_bp"))}</strong></div>
               </div>
               <div class="spread-line">
                 信用利差：{_fmt_bp(tenor.get("spread_latest_bp"))}；
@@ -1132,6 +1232,172 @@ def _history_blocks(report: dict) -> str:
     return "\n".join(blocks) if blocks else '<p class="muted">暂无历史表现数据。</p>'
 
 
+def _daily_reflection_blocks(report: dict) -> str:
+    reflection = report.get("daily_reflection") or {}
+    summary = reflection.get("summary") or {}
+    records = reflection.get("latest_evaluations") or []
+    if not reflection.get("enabled", True):
+        return '<p class="muted">每日信号复盘已关闭。</p>'
+    if not records:
+        plain = summary.get("plain") or "暂无到期信号可复盘。今天的信号已写入日志，下一次有新交易日数据时自动评价。"
+        return f"""
+        <div class="note">{html.escape(str(plain))}</div>
+        <div class="file-list" style="margin-top: 10px;">
+          <div>信号账本：{html.escape(str(reflection.get("ledger_path", "")))}</div>
+          <div>今天新增信号：{html.escape(str(reflection.get("today_signal_count", 0)))} 条；等待复盘：{html.escape(str(summary.get("pending_count", 0)))} 条。</div>
+        </div>
+        """
+
+    cards = []
+    for row in records:
+        result = str(row.get("reflection_result") or "")
+        ok_class = "ok" if result == "对了" else "partial" if result == "基本对" else "bad"
+        predicted = str(row.get("display_prediction") or row.get("display_direction") or "")
+        actual = str(row.get("actual_direction") or "")
+        tags = str(row.get("reason_tags") or "")
+        cards.append(
+            f"""
+            <article class="reflection-card {ok_class}">
+              <div class="reflection-head">
+                <div>
+                  <strong>{html.escape(str(row.get("tenor_label") or row.get("target_col") or "期限"))}</strong>
+                  <span>{html.escape(str(row.get("prediction_date", "")))} 信号，{html.escape(str(row.get("realized_date", "")))} 复盘</span>
+                </div>
+                <span class="reflection-result">{html.escape(result or "待复盘")}</span>
+              </div>
+              <div class="reflection-facts">
+                <span>昨日信号：{html.escape(predicted)}</span>
+                <span>实际方向：{html.escape(actual)}</span>
+                <span>收益率变化：{_fmt_bp(row.get("realized_change_bp"))}</span>
+                <span>利率端：{_fmt_bp(row.get("treasury_change_bp"))}</span>
+                <span>利差端：{_fmt_bp(row.get("spread_change_bp"))}</span>
+              </div>
+              <p>{html.escape(str(row.get("reflection_reason") or ""))}</p>
+              {f'<div class="reflection-tags">{html.escape(tags)}</div>' if tags else ''}
+            </article>
+            """
+        )
+    accuracy = summary.get("accuracy")
+    accuracy_text = _fmt_prob(accuracy) if accuracy is not None else "暂无"
+    return f"""
+    <div class="reflection-summary">
+      <div>{html.escape(str(summary.get("plain", "")))}</div>
+      <div>累计复盘：{html.escape(str(summary.get("evaluated_count", 0)))} 条；累计兑现/基本兑现率：{accuracy_text}；待复盘：{html.escape(str(summary.get("pending_count", 0)))} 条。</div>
+    </div>
+    <div class="reflection-grid">
+      {''.join(cards)}
+    </div>
+    <div class="file-list" style="margin-top: 10px;">
+      <div>信号账本：{html.escape(str(reflection.get("ledger_path", "")))}</div>
+      <div>噪声阈值：收益率次日变化绝对值不超过 {html.escape(str(reflection.get("neutral_bp", "")))}bp 时，按“震荡”评价。</div>
+    </div>
+    """
+
+
+def _model_governance_blocks(report: dict) -> str:
+    governance = report.get("model_governance") or {}
+    if not governance.get("enabled", False):
+        return '<p class="muted">模型治理监控未开启。</p>'
+    performance = governance.get("performance") or {}
+    data_drift = governance.get("data_drift") or {}
+    prediction_drift = governance.get("prediction_drift") or {}
+    historical_replay = governance.get("historical_replay") or {}
+    historical_replay_robustness = governance.get("historical_replay_robustness") or {}
+    retrain = governance.get("retrain_decision") or {}
+    horizon_rows = []
+    for item in performance.get("by_horizon") or []:
+        horizon_rows.append(
+            f"""
+            <div class="governance-metric">
+              <span>T+{html.escape(str(item.get("horizon_days", "")))} 复盘</span>
+              <strong>{_fmt_prob(item.get("recent_success_rate") if item.get("recent_success_rate") is not None else item.get("success_rate"))}</strong>
+              <em>样本 {html.escape(str(item.get("recent_count", item.get("evaluated_count", 0))))}/{html.escape(str(item.get("evaluated_count", 0)))}</em>
+            </div>
+            """
+        )
+    if not horizon_rows:
+        horizon_rows.append('<div class="governance-metric"><span>多周期复盘</span><strong>暂无</strong><em>等待更多样本</em></div>')
+
+    trigger_rows = []
+    for item in retrain.get("triggers") or []:
+        trigger_rows.append(f"<li>{html.escape(str(item.get('name', '')))}：{html.escape(str(item.get('detail', '')))}</li>")
+    if not trigger_rows:
+        trigger_rows.append("<li>暂无触发式重训信号。</li>")
+
+    top_drift = []
+    for item in (data_drift.get("top_features") or [])[:5]:
+        top_drift.append(
+            f"<li>{html.escape(str(item.get('feature', '')))}：均值漂移 {html.escape(_fmt_float(item.get('abs_mean_shift_z'), 2))} 个标准差</li>"
+        )
+    if not top_drift:
+        top_drift.append("<li>暂无显著漂移特征。</li>")
+
+    commands = []
+    for command in retrain.get("suggested_commands") or []:
+        commands.append(f"<code>{html.escape(str(command))}</code>")
+
+    history_block = ""
+    if historical_replay.get("has_data"):
+        best = historical_replay.get("best") or {}
+        baseline = historical_replay.get("baseline") or {}
+        history_block = f"""
+        <div class="note" style="margin-bottom: 12px;">
+          历史回放 shadow 候选：<strong>{html.escape(str(best.get("model_set_name", "暂无")))}</strong>；
+          保留检验期 T+5 加权得分 {_fmt_prob(best.get("holdout_t5_success_rate"))}，
+          三模型平均为 {_fmt_prob(baseline.get("holdout_t5_success_rate"))}。
+          这只作为候选观察，不自动替换主模型。
+          <div style="margin-top: 6px;">对比报告：{html.escape(str(historical_replay.get("comparison_html_path", "")))}</div>
+        </div>
+        """
+    if historical_replay_robustness.get("has_data"):
+        history_block += f"""
+        <div class="note" style="margin-bottom: 12px;">
+          {html.escape(str(historical_replay_robustness.get("plain", "")))}
+          <div style="margin-top: 6px;">稳健性报告：{html.escape(str(historical_replay_robustness.get("html_path", "")))}</div>
+        </div>
+        """
+
+    return f"""
+    <div class="governance-status">
+      <div>
+        <span>当前决策</span>
+        <strong>{html.escape(str(retrain.get("status", "暂无")) )}</strong>
+        <p>{html.escape(str(retrain.get("action", "")))}</p>
+      </div>
+      <div>
+        <span>数据漂移</span>
+        <strong>{html.escape(str(data_drift.get("status", "暂无")) )}</strong>
+        <p>{html.escape(str(data_drift.get("plain", "")))}</p>
+      </div>
+      <div>
+        <span>预测分布漂移</span>
+        <strong>{html.escape(str(prediction_drift.get("status", "暂无")) )}</strong>
+        <p>{html.escape(str(prediction_drift.get("plain", "")))}</p>
+      </div>
+    </div>
+    <div class="governance-grid">
+      {''.join(horizon_rows)}
+    </div>
+    <div class="governance-columns">
+      <div>
+        <h3>触发器</h3>
+        <ul>{''.join(trigger_rows)}</ul>
+      </div>
+      <div>
+        <h3>漂移最大的特征</h3>
+        <ul>{''.join(top_drift)}</ul>
+      </div>
+    </div>
+    {history_block}
+    <div class="note">Challenger 规则：新模型先 shadow 运行，只做旁路预测和复盘；至少积累 T+5 复盘样本后，再比较是否能升为主模型。</div>
+    <div class="file-list" style="margin-top: 10px;">
+      <div>多周期评价明细：{html.escape(str(governance.get("evaluation_ledger_path", "")))}</div>
+      <div>治理 JSON：{html.escape(str(governance.get("governance_report_path", "")))}</div>
+      {''.join(f'<div>建议命令：{item}</div>' for item in commands[:2])}
+    </div>
+    """
+
+
 def _model_prediction_blocks(report: dict) -> str:
     blocks = []
     for index, item in enumerate(report.get("predictions", []), start=1):
@@ -1174,7 +1440,578 @@ def _model_prediction_blocks(report: dict) -> str:
     return "\n".join(blocks)
 
 
-def write_daily_html(report: dict, path: str | Path) -> None:
+def _modern_daily_report_css() -> str:
+    """Visual theme layered over the portable base styles kept in the report."""
+    return """
+    :root {
+      --ink: #101828;
+      --muted: #475467;
+      --subtle: #667085;
+      --line: #d0d5dd;
+      --line-soft: #eaecf0;
+      --paper: #ffffff;
+      --panel: #f9fafb;
+      --back: #f2f4f7;
+      --bearish: #067647;
+      --bullish: #b42318;
+      --range: #b54708;
+      --blue: #175cd3;
+      --blue-soft: #eff8ff;
+      --success: #067647;
+      --danger: #b42318;
+      --shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
+    }
+    html {
+      scroll-behavior: smooth;
+      background: var(--back);
+    }
+    body {
+      min-width: 320px;
+      background: var(--back);
+      color: var(--ink);
+      font-family: "Segoe UI Variable", "PingFang SC", "Microsoft YaHei", "Segoe UI", sans-serif;
+      font-size: 15px;
+      line-height: 1.6;
+      text-rendering: optimizeLegibility;
+      -webkit-font-smoothing: antialiased;
+      font-variant-numeric: tabular-nums;
+    }
+    .skip-link {
+      position: fixed;
+      top: 10px;
+      left: 10px;
+      z-index: 1000;
+      transform: translateY(-160%);
+      padding: 9px 12px;
+      border-radius: 6px;
+      background: var(--ink);
+      color: #fff;
+      text-decoration: none;
+    }
+    .skip-link:focus { transform: translateY(0); }
+    .wrap { width: min(1240px, calc(100% - 48px)); }
+    .top {
+      border: 0;
+      border-bottom: 1px solid var(--line);
+      background: var(--paper);
+    }
+    .report-bar {
+      min-height: 52px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 20px;
+      border-bottom: 1px solid var(--line-soft);
+    }
+    .brand,
+    .report-context {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .brand {
+      color: var(--ink);
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .brand-mark {
+      width: 28px;
+      height: 28px;
+      display: inline-grid;
+      place-items: center;
+      border-radius: 6px;
+      background: var(--ink);
+      color: #fff;
+      font-size: 14px;
+      line-height: 1;
+    }
+    .report-context {
+      color: var(--muted);
+      font-size: 13px;
+      white-space: nowrap;
+    }
+    .edition-badge {
+      display: inline-flex;
+      align-items: center;
+      min-height: 28px;
+      padding: 3px 9px;
+      border: 1px solid #b2ccff;
+      border-radius: 6px;
+      background: var(--blue-soft);
+      color: #1849a9;
+      font-weight: 700;
+    }
+    .hero {
+      padding: 30px 0 28px;
+      grid-template-columns: minmax(0, 1fr) 280px;
+      gap: 36px;
+      align-items: center;
+    }
+    .eyebrow {
+      margin-bottom: 8px;
+      color: var(--blue);
+      font-size: 13px;
+      font-weight: 700;
+    }
+    h1 {
+      max-width: 840px;
+      font-size: 34px;
+      line-height: 1.2;
+      font-weight: 750;
+      letter-spacing: 0;
+    }
+    .hero p {
+      margin-top: 12px;
+      max-width: 860px;
+      color: var(--muted);
+      font-size: 15px;
+      line-height: 1.7;
+    }
+    .signal-box {
+      min-height: 132px;
+      padding: 18px 20px;
+      border: 1px solid var(--line);
+      border-left: 4px solid var(--range);
+      border-radius: 8px;
+      background: var(--paper);
+      box-shadow: var(--shadow);
+    }
+    .signal-box.bullish,
+    .signal-box.tilt-bullish { border-left-color: var(--bullish); }
+    .signal-box.bearish,
+    .signal-box.tilt-bearish { border-left-color: var(--bearish); }
+    .signal-box.neutral { border-left-color: var(--subtle); }
+    .signal-label {
+      color: var(--subtle);
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .signal-value {
+      margin-top: 2px;
+      font-size: 30px;
+      font-weight: 750;
+    }
+    .signal-box .muted { margin-top: 8px; font-size: 13px; }
+    .signal-details {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--line-soft);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      color: var(--subtle);
+      font-size: 12px;
+    }
+    .signal-details strong { color: var(--ink); font-size: 13px; }
+    .report-nav {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      border-bottom: 1px solid var(--line);
+      background: rgba(255, 255, 255, 0.96);
+    }
+    .nav-list {
+      min-height: 46px;
+      display: flex;
+      align-items: stretch;
+      gap: 4px;
+      overflow-x: auto;
+      scrollbar-width: thin;
+    }
+    .nav-list a {
+      min-height: 44px;
+      display: inline-flex;
+      align-items: center;
+      padding: 0 12px;
+      border-bottom: 2px solid transparent;
+      color: var(--muted);
+      font-size: 13px;
+      font-weight: 650;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+    .nav-list a:hover {
+      border-bottom-color: var(--blue);
+      color: var(--blue);
+    }
+    .nav-list a:focus-visible,
+    a:focus-visible {
+      outline: 3px solid #84adff;
+      outline-offset: 2px;
+      border-radius: 4px;
+    }
+    .main {
+      padding: 0 0 48px;
+      display: block;
+    }
+    .section {
+      padding: 32px 0;
+      border: 0;
+      border-bottom: 1px solid var(--line);
+      border-radius: 0;
+      background: transparent;
+      box-shadow: none;
+      scroll-margin-top: 56px;
+    }
+    .section:last-child { border-bottom: 0; }
+    .section-heading {
+      display: flex;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px;
+      margin-bottom: 18px;
+    }
+    .section-kicker {
+      display: block;
+      margin-bottom: 3px;
+      color: var(--blue);
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .section h2,
+    .section-heading h2 {
+      margin: 0;
+      color: var(--ink);
+      font-size: 21px;
+      line-height: 1.3;
+      font-weight: 750;
+      letter-spacing: 0;
+    }
+    .section-heading p {
+      max-width: 620px;
+      margin: 0;
+      color: var(--muted);
+      font-size: 13px;
+      text-align: right;
+    }
+    .overview-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1.55fr) minmax(320px, 0.85fr);
+      gap: 28px;
+      align-items: start;
+    }
+    .takeaway-panel {
+      min-height: 146px;
+      padding: 20px 22px;
+      border-left: 4px solid var(--blue);
+      background: var(--paper);
+    }
+    .takeaway {
+      margin: 0;
+      color: #344054;
+      font-size: 17px;
+      line-height: 1.8;
+    }
+    .probability-panel {
+      min-height: 146px;
+      padding: 18px 20px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--paper);
+      box-shadow: var(--shadow);
+    }
+    .probability-panel h3 {
+      margin: 0 0 14px;
+      font-size: 14px;
+      font-weight: 700;
+    }
+    .meta-grid {
+      margin-top: 22px;
+      padding-top: 18px;
+      border-top: 1px solid var(--line-soft);
+      gap: 0;
+    }
+    .metric {
+      min-height: 62px;
+      padding: 3px 18px;
+      border: 0;
+      border-left: 1px solid var(--line-soft);
+      border-radius: 0;
+      background: transparent;
+    }
+    .metric:first-child { border-left: 0; padding-left: 0; }
+    .metric span {
+      color: var(--subtle);
+      font-size: 12px;
+    }
+    .metric strong {
+      margin-top: 5px;
+      color: var(--ink);
+      font-size: 15px;
+      line-height: 1.45;
+    }
+    .term-grid,
+    .model-grid,
+    .history-grid,
+    .reflection-grid {
+      gap: 16px;
+    }
+    .term-card,
+    .model-block,
+    .history-card,
+    .reflection-card {
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      background: var(--paper);
+      box-shadow: var(--shadow);
+    }
+    .term-card { padding: 18px; }
+    .model-block { padding: 16px; }
+    .history-card { padding: 15px; }
+    .term-head,
+    .model-head { gap: 16px; }
+    .term-head h3 { font-size: 22px; font-weight: 750; }
+    .model-head h3 { font-size: 15px; }
+    .pill {
+      min-width: 62px;
+      min-height: 30px;
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .pill.bearish { background: var(--bearish); }
+    .pill.bullish { background: var(--bullish); }
+    .pill.range { background: var(--range); }
+    .pill.neutral { background: #344054; }
+    .pill.tilt-bearish {
+      border: 1px solid #75e0a7;
+      background: #ecfdf3;
+      color: #05603a;
+    }
+    .pill.tilt-bullish {
+      border: 1px solid #fda29b;
+      background: #fef3f2;
+      color: #912018;
+    }
+    .prob-list { gap: 11px; }
+    .prob-row {
+      grid-template-columns: 46px minmax(80px, 1fr) 58px;
+      gap: 11px;
+      font-size: 13px;
+    }
+    .prob-label { color: #344054; font-weight: 650; }
+    .prob-track {
+      height: 8px;
+      border-radius: 4px;
+      background: #eaecf0;
+    }
+    .prob-fill { border-radius: 4px; }
+    .prob-value { color: var(--muted); font-weight: 650; }
+    .bar-bearish { background: var(--bearish); }
+    .bar-bullish { background: var(--bullish); }
+    .bar-range { background: var(--range); }
+    .muted { color: var(--muted); }
+    .date-line {
+      margin-bottom: 8px;
+      color: var(--subtle);
+      font-size: 12px;
+    }
+    .spark-wrap { margin: 12px 0 14px; }
+    .spark-wrap svg {
+      height: auto;
+      aspect-ratio: 300 / 128;
+      border-color: var(--line-soft);
+      border-radius: 6px;
+      background: #fcfcfd;
+    }
+    .spark-dates { color: var(--subtle); font-size: 11px; }
+    .term-metrics {
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0;
+      border: 1px solid var(--line-soft);
+      border-radius: 6px;
+      overflow: hidden;
+    }
+    .term-metrics div {
+      padding: 10px 11px;
+      border: 0;
+      border-left: 1px solid var(--line-soft);
+      border-radius: 0;
+      background: var(--paper);
+    }
+    .term-metrics div:first-child { border-left: 0; }
+    .term-metrics span { color: var(--subtle); font-size: 11px; }
+    .term-metrics strong { margin-top: 4px; color: var(--ink); font-size: 14px; }
+    .value-up { color: var(--bullish) !important; }
+    .value-down { color: var(--bearish) !important; }
+    .value-flat { color: var(--muted) !important; }
+    .spread-line {
+      padding: 10px 12px;
+      border: 1px solid #b2ddff;
+      border-radius: 6px;
+      background: var(--blue-soft);
+      color: #175cd3;
+    }
+    .ensemble-probs {
+      padding: 12px;
+      border-color: var(--line-soft);
+      border-radius: 6px;
+      background: var(--panel);
+    }
+    .signal-subtitle { color: var(--subtle); font-weight: 650; }
+    .model-meta {
+      color: var(--subtle);
+      font-size: 11px;
+      line-height: 1.55;
+    }
+    .reflection-summary {
+      border-left-color: var(--blue);
+      border-radius: 6px;
+      background: var(--blue-soft);
+      color: #1849a9;
+    }
+    .reflection-card.ok {
+      border-color: #abefc6;
+      background: #f6fef9;
+    }
+    .reflection-card.partial {
+      border-color: #fedf89;
+      background: #fffaeb;
+    }
+    .reflection-card.bad {
+      border-color: #fecdca;
+      background: #fef3f2;
+    }
+    .reflection-result {
+      min-height: 28px;
+      border-radius: 6px;
+    }
+    .reflection-card.ok .reflection-result { background: var(--success); }
+    .reflection-card.partial .reflection-result { background: var(--range); }
+    .reflection-card.bad .reflection-result { background: var(--danger); }
+    .governance-status,
+    .governance-grid,
+    .governance-columns { gap: 14px; }
+    .governance-status > div,
+    .governance-metric,
+    .governance-columns > div {
+      border-color: var(--line);
+      border-radius: 8px;
+      background: var(--paper);
+      box-shadow: var(--shadow);
+    }
+    .governance-status strong { font-size: 18px; }
+    .governance-metric strong { font-size: 22px; }
+    .note {
+      border-left: 3px solid var(--subtle);
+      border-radius: 6px;
+      background: var(--panel);
+      color: #344054;
+    }
+    .good { color: var(--success); }
+    .bad { color: var(--danger); }
+    .file-list { color: var(--subtle); font-size: 12px; }
+    code {
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: #eaecf0;
+      color: #344054;
+      font-family: "Cascadia Mono", Consolas, monospace;
+      overflow-wrap: anywhere;
+    }
+    .reading-note {
+      display: grid;
+      grid-template-columns: auto 1fr;
+      gap: 12px;
+      align-items: start;
+    }
+    .reading-note strong { color: var(--ink); }
+    @media (max-width: 960px) {
+      .hero { grid-template-columns: minmax(0, 1fr) 230px; gap: 24px; }
+      .overview-grid { grid-template-columns: 1fr; }
+      .meta-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); row-gap: 18px; }
+      .metric:nth-child(3) { border-left: 0; padding-left: 0; }
+      .governance-status,
+      .governance-grid { grid-template-columns: 1fr; }
+    }
+    @media (max-width: 720px) {
+      .wrap { width: min(100% - 28px, 1240px); }
+      .report-bar { min-height: 60px; align-items: flex-start; padding: 10px 0; }
+      .report-context { align-items: flex-end; flex-direction: column; gap: 3px; }
+      .hero,
+      .term-grid,
+      .model-grid,
+      .history-grid,
+      .reflection-grid,
+      .governance-columns { grid-template-columns: 1fr; }
+      .hero { padding: 24px 0; }
+      h1 { font-size: 28px; }
+      .signal-box { min-height: 112px; }
+      .nav-list a { padding: 0 10px; }
+      .section { padding: 26px 0; }
+      .section-heading { align-items: flex-start; flex-direction: column; gap: 5px; }
+      .section-heading p { text-align: left; }
+      .meta-grid { grid-template-columns: 1fr; row-gap: 0; }
+      .metric,
+      .metric:first-child,
+      .metric:nth-child(3) {
+        min-height: 58px;
+        padding: 10px 0;
+        border-left: 0;
+        border-top: 1px solid var(--line-soft);
+      }
+      .metric:first-child { border-top: 0; }
+      .term-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .term-metrics div:nth-child(3) { border-left: 0; border-top: 1px solid var(--line-soft); }
+      .term-metrics div:nth-child(4) { border-top: 1px solid var(--line-soft); }
+      .reflection-head,
+      .model-head,
+      .term-head { flex-wrap: wrap; }
+      .reflection-facts { grid-template-columns: 1fr; }
+      .takeaway-panel { padding: 17px 18px; }
+      .takeaway { font-size: 16px; }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      html { scroll-behavior: auto; }
+    }
+    @media print {
+      @page { size: A4; margin: 12mm; }
+      * {
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
+      }
+      html,
+      body { background: #fff; }
+      body { font-size: 10.5pt; }
+      .wrap { width: 100%; max-width: none; }
+      .report-nav,
+      .skip-link { display: none !important; }
+      .top { border-bottom: 1px solid #98a2b3; }
+      .report-bar { min-height: 40px; }
+      .hero { grid-template-columns: minmax(0, 1fr) 190px; padding: 18px 0; }
+      h1 { font-size: 23pt; }
+      .signal-box { min-height: 96px; box-shadow: none; }
+      .main { padding-bottom: 0; }
+      .section { padding: 18px 0; scroll-margin-top: 0; }
+      .section,
+      .term-card,
+      .model-block,
+      .history-card,
+      .reflection-card,
+      .governance-status > div,
+      .governance-metric,
+      .governance-columns > div { break-inside: avoid; box-shadow: none; }
+      .term-grid,
+      .model-grid,
+      .history-grid,
+      .reflection-grid { gap: 10px; }
+      .section-heading { margin-bottom: 12px; }
+      .spark-wrap svg { max-height: 120px; }
+      .file-list { font-size: 8pt; }
+    }
+    @media (forced-colors: active) {
+      .pill,
+      .edition-badge,
+      .signal-box,
+      .term-card,
+      .model-block { border: 1px solid CanvasText; }
+      .prob-fill { forced-color-adjust: none; }
+    }
+    """
+
+
+def _write_daily_html_dashboard(report: dict, path: str | Path) -> None:
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     summary = _signal_summary(report)
@@ -1186,6 +2023,35 @@ def write_daily_html(report: dict, path: str | Path) -> None:
         horizon = str(predictions[0].get("horizon_days", ""))
     else:
         horizon = ""
+    model_paths = [str(item.get("model_dir", "")) for item in report.get("predictions", []) if item.get("model_dir")]
+    explicit_edition = report.get("model_edition") or {}
+    explicit_key = explicit_edition.get("key") if isinstance(explicit_edition, dict) else ""
+    _, report_variant, report_variant_detail = edition_identity(model_paths, edition_key=explicit_key)
+    as_of_date = prediction_date or str(report.get("data_end", ""))
+    tenor_ensembles = [
+        tenor.get("ensemble_prediction") or {}
+        for tenor in (report.get("market_snapshot") or {}).get("tenors", [])
+    ]
+    strict_directions = [
+        str(item.get("threshold_prediction", ""))
+        for item in tenor_ensembles
+        if item.get("is_active") and item.get("threshold_prediction") in {"看多", "看空"}
+    ]
+    if not strict_directions:
+        strict_signal = "无有效方向"
+    elif len(set(strict_directions)) == 1:
+        strict_signal = strict_directions[0]
+    else:
+        strict_signal = "方向分歧"
+    curve_freshness = report.get("curve_freshness") or {}
+    freshness_block = ""
+    if curve_freshness.get("plain"):
+        tone_class = "bad" if curve_freshness.get("status") == "stale" else "good"
+        freshness_block = f"""
+        <div class="note" style="margin-top: 12px;">
+          <strong class="{tone_class}">数据新鲜度：</strong>{html.escape(str(curve_freshness.get("plain", "")))}
+        </div>
+        """
 
     html_text = f"""<!doctype html>
 <html lang="zh-CN">
@@ -1514,6 +2380,169 @@ def write_daily_html(report: dict, path: str | Path) -> None:
       color: var(--ink);
       font-size: 16px;
     }}
+    .reflection-summary {{
+      display: grid;
+      gap: 6px;
+      border-left: 4px solid var(--blue);
+      padding: 12px 14px;
+      background: var(--blue-soft);
+      border-radius: 6px;
+      color: #255873;
+      margin-bottom: 14px;
+    }}
+    .reflection-grid {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+    }}
+    .reflection-card {{
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 13px;
+      background: #fbfdff;
+      box-shadow: 0 5px 16px rgba(20, 36, 56, 0.04);
+    }}
+    .reflection-card.ok {{
+      border-color: #b9e4cf;
+      background: #f5fcf8;
+    }}
+    .reflection-card.partial {{
+      border-color: #ecd59e;
+      background: #fffaf0;
+    }}
+    .reflection-card.bad {{
+      border-color: #f0c2c2;
+      background: #fff8f8;
+    }}
+    .reflection-head {{
+      display: flex;
+      justify-content: space-between;
+      gap: 12px;
+      align-items: flex-start;
+      margin-bottom: 10px;
+    }}
+    .reflection-head strong {{
+      display: block;
+      font-size: 16px;
+    }}
+    .reflection-head span {{
+      display: block;
+      color: var(--muted);
+      font-size: 12px;
+    }}
+    .reflection-result {{
+      min-width: 46px;
+      text-align: center;
+      border-radius: 999px;
+      padding: 4px 9px;
+      color: #fff !important;
+      font-weight: 700;
+      background: var(--muted);
+    }}
+    .reflection-card.ok .reflection-result {{
+      background: var(--bullish);
+    }}
+    .reflection-card.partial .reflection-result {{
+      background: var(--range);
+    }}
+    .reflection-card.bad .reflection-result {{
+      background: var(--bearish);
+    }}
+    .reflection-facts {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 6px;
+      color: var(--muted);
+      font-size: 12px;
+      margin-bottom: 8px;
+    }}
+    .reflection-card p {{
+      margin: 0;
+      color: #334155;
+      font-size: 13px;
+    }}
+    .reflection-tags {{
+      margin-top: 9px;
+      color: var(--muted);
+      font-size: 12px;
+    }}
+    .governance-status {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }}
+    .governance-status > div {{
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+      background: linear-gradient(180deg, #fbfdff 0%, #f6f9fc 100%);
+      box-shadow: 0 5px 16px rgba(20, 36, 56, 0.04);
+    }}
+    .governance-status span,
+    .governance-metric span {{
+      display: block;
+      color: var(--muted);
+      font-size: 13px;
+      margin-bottom: 6px;
+    }}
+    .governance-status strong {{
+      display: block;
+      color: var(--ink);
+      font-size: 20px;
+      margin-bottom: 8px;
+    }}
+    .governance-status p {{
+      margin: 0;
+      color: #334155;
+      line-height: 1.65;
+      font-size: 14px;
+    }}
+    .governance-grid {{
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 14px;
+    }}
+    .governance-metric {{
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 13px;
+      background: #ffffff;
+    }}
+    .governance-metric strong {{
+      display: block;
+      color: var(--ink);
+      font-size: 24px;
+      margin-bottom: 4px;
+    }}
+    .governance-metric em {{
+      color: var(--muted);
+      font-style: normal;
+      font-size: 13px;
+    }}
+    .governance-columns {{
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 12px;
+      margin-bottom: 12px;
+    }}
+    .governance-columns > div {{
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 14px;
+      background: #fbfdff;
+    }}
+    .governance-columns h3 {{
+      margin: 0 0 10px;
+      font-size: 16px;
+    }}
+    .governance-columns ul {{
+      margin: 0;
+      padding-left: 18px;
+      color: #334155;
+      line-height: 1.75;
+    }}
     .note {{
       border-left: 4px solid var(--range);
       padding: 12px 14px;
@@ -1529,7 +2558,7 @@ def write_daily_html(report: dict, path: str | Path) -> None:
       overflow-wrap: anywhere;
     }}
     @media (max-width: 780px) {{
-      .hero, .model-grid, .meta-grid, .term-grid, .history-grid {{
+      .hero, .model-grid, .meta-grid, .term-grid, .history-grid, .reflection-grid, .governance-status, .governance-grid, .governance-columns {{
         grid-template-columns: 1fr;
       }}
       h1 {{
@@ -1543,26 +2572,62 @@ def write_daily_html(report: dict, path: str | Path) -> None:
       }}
     }}
   </style>
+  <style>
+{_modern_daily_report_css()}
+  </style>
 </head>
 <body>
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
   <header class="top">
+    <div class="wrap report-bar">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">债</span><span>信用债智能研究日报</span></div>
+      <div class="report-context">
+        <span class="edition-badge">{html.escape(report_variant)}</span>
+        <time datetime="{html.escape(as_of_date)}">数据截至 {html.escape(as_of_date)}</time>
+      </div>
+    </div>
     <div class="wrap hero">
       <div>
-        <div class="eyebrow">信用债每日 AI 观察</div>
+        <div class="eyebrow">未来 {html.escape(horizon or "未配置")} 个交易日 · {html.escape(report_variant_detail)}</div>
         <h1>{html.escape(summary["title"])}</h1>
-        <p>{html.escape(summary["plain"])}</p>
+        <p>基于DM点时数据，对3年、5年、10年和20年信用债收益率方向进行独立预测与联合观察。</p>
       </div>
-      <div class="signal-box">
+      <aside class="signal-box {summary["tone"]}" aria-label="综合方向">
         <div class="signal-label">综合方向</div>
         <div class="signal-value {summary["tone"]}">{html.escape(summary["direction"])}</div>
         <div class="muted">信号强度：{html.escape(summary["strength"])}</div>
-      </div>
+        <div class="signal-details"><span>严格信号</span><strong>{html.escape(strict_signal)}</strong></div>
+      </aside>
     </div>
   </header>
-  <main class="wrap main">
-    <section class="section">
-      <h2>一句话结论</h2>
-      <p class="takeaway">{html.escape(summary["plain"])}</p>
+  <nav class="report-nav" aria-label="日报章节">
+    <div class="wrap nav-list">
+      <a href="#overview">执行摘要</a>
+      <a href="#tenors">期限信号</a>
+      <a href="#reflection">昨日复盘</a>
+      <a href="#governance">模型治理</a>
+      <a href="#models">模型明细</a>
+      <a href="#method">阅读口径</a>
+    </div>
+  </nav>
+  <main id="main-content" class="wrap main">
+    <section class="section" id="overview" aria-labelledby="overview-title">
+      <div class="section-heading">
+        <div><span class="section-kicker">执行摘要</span><h2 id="overview-title">今日判断</h2></div>
+        <p>四个期限等权观察，市场方向使用红多绿空，严格信号采用55%概率门槛。</p>
+      </div>
+      <div class="overview-grid">
+        <div class="takeaway-panel">
+          <p class="takeaway">{html.escape(summary["plain"])}</p>
+          {freshness_block}
+        </div>
+        <div class="probability-panel" aria-label="综合概率">
+          <h3>综合概率</h3>
+          <div class="prob-list">
+            {_probability_rows(avg)}
+          </div>
+        </div>
+      </div>
       <div class="meta-grid">
         <div class="metric"><span>预测日期</span><strong>{html.escape(prediction_date or report.get("data_end", ""))}</strong></div>
         <div class="metric"><span>预测周期</span><strong>{html.escape(horizon or "未配置")} 个交易日</strong></div>
@@ -1571,44 +2636,76 @@ def write_daily_html(report: dict, path: str | Path) -> None:
       </div>
     </section>
 
-    <section class="section">
-      <h2>综合概率</h2>
-      <div class="prob-list">
-        {_probability_rows(avg)}
+    <section class="section" id="tenors" aria-labelledby="tenors-title">
+      <div class="section-heading">
+        <div><span class="section-kicker">核心信号</span><h2 id="tenors-title">3年 / 5年 / 10年 / 20年期限走势</h2></div>
+        <p>收益率上行用红色、下行用绿色；颜色之外同时保留方向文字、正负号与精确数值。</p>
       </div>
-    </section>
-
-    <section class="section">
-      <h2>3年 / 5年 / 10年 / 20年期限走势</h2>
       <div class="term-grid">
         {_term_blocks(report)}
       </div>
     </section>
 
-    <section class="section">
-      <h2>模型明细与参照</h2>
+    <section class="section" id="reflection" aria-labelledby="reflection-title">
+      <div class="section-heading">
+        <div><span class="section-kicker">持续学习</span><h2 id="reflection-title">昨日信号复盘</h2></div>
+        <p>用新到数据检验上一期信号，记录兑现情况、方向误差与主要驱动。</p>
+      </div>
+      {_daily_reflection_blocks(report)}
+    </section>
+
+    <section class="section" id="governance" aria-labelledby="governance-title">
+      <div class="section-heading">
+        <div><span class="section-kicker">风险控制</span><h2 id="governance-title">模型治理与重训监控</h2></div>
+        <p>监控表现、数据漂移与预测漂移；候选模型只进行旁路观察，不自动替换主模型。</p>
+      </div>
+      {_model_governance_blocks(report)}
+    </section>
+
+    <section class="section" id="models" aria-labelledby="models-title">
+      <div class="section-heading">
+        <div><span class="section-kicker">可追溯性</span><h2 id="models-title">模型明细与参照</h2></div>
+        <p>{html.escape(report_variant_detail)}，每个期限独立输出概率与方向。</p>
+      </div>
       <div class="model-grid">
         {_model_prediction_blocks(report)}
       </div>
     </section>
 
-    <section class="section">
-      <h2>模型分歧与历史表现</h2>
+    <section class="section" id="history" aria-labelledby="history-title">
+      <div class="section-heading">
+        <div><span class="section-kicker">历史证据</span><h2 id="history-title">模型分歧与历史表现</h2></div>
+        <p>历史区间随训练方案而异，跨版本不可直接横向比较，也不代表未来收益承诺。</p>
+      </div>
       <div class="note">{html.escape(_divergence_text(report))}</div>
       <div class="history-grid" style="margin-top: 14px;">
         {_history_blocks(report)}
       </div>
     </section>
 
-    <section class="section">
-      <h2>怎么读</h2>
-      <div class="note">这是一份研究辅助输出，不是自动交易指令。看空表示模型更担心收益率上行、债券价格承压；看多表示模型更倾向收益率下行；震荡表示方向优势不明显。</div>
+    <section class="section" id="method" aria-labelledby="method-title">
+      <div class="section-heading">
+        <div><span class="section-kicker">使用边界</span><h2 id="method-title">阅读口径</h2></div>
+      </div>
+      <div class="note reading-note"><strong>研究辅助</strong><span>这不是自动交易指令。看空表示模型更担心收益率上行、债券价格承压；看多表示模型更倾向收益率下行；震荡表示方向优势不明显。实际决策仍需结合资金面、供给、信用事件与组合约束。</span></div>
     </section>
   </main>
 </body>
 </html>
 """
     path.write_text(html_text, encoding="utf-8")
+
+
+def write_daily_html(report: dict, path: str | Path) -> None:
+    """Render the daily report with the institutional research-note layout."""
+    from .institutional_daily_report import write_institutional_daily_html
+
+    write_institutional_daily_html(
+        report=report,
+        path=path,
+        summary=_signal_summary(report),
+        divergence_text=_divergence_text(report),
+    )
 
 
 def write_daily_markdown(report: dict, path: str | Path) -> None:
@@ -1625,6 +2722,43 @@ def write_daily_markdown(report: dict, path: str | Path) -> None:
             pred_lines.append(f"- `{item.get('model_dir', '')}`：失败，{item.get('error', '')}")
     if not pred_lines:
         pred_lines.append("- 未配置模型目录，本次只完成 DM 数据更新。")
+    reflection = report.get("daily_reflection") or {}
+    reflection_summary = reflection.get("summary") or {}
+    reflection_lines = [
+        f"- 复盘说明：{reflection_summary.get('plain', '暂无可复盘的历史信号。')}",
+        f"- 信号账本：`{reflection.get('ledger_path', '')}`",
+        f"- 本次到期复盘：{len(reflection.get('latest_evaluations') or [])} 条；今日新增信号：{reflection.get('today_signal_count', 0)} 条；待复盘：{reflection_summary.get('pending_count', 0)} 条。",
+    ]
+    for item in reflection.get("latest_evaluations") or []:
+        reflection_lines.append(
+            f"- {item.get('tenor_label', item.get('target_col', '期限'))}：{item.get('reflection_result', '')}；"
+            f"昨日信号 {item.get('display_prediction', '')}，实际 {item.get('actual_direction', '')}，"
+            f"收益率变化 {_fmt_bp(item.get('realized_change_bp'))}。{item.get('reflection_reason', '')}"
+        )
+
+    governance = report.get("model_governance") or {}
+    performance = governance.get("performance") or {}
+    data_drift = governance.get("data_drift") or {}
+    prediction_drift = governance.get("prediction_drift") or {}
+    historical_replay = governance.get("historical_replay") or {}
+    historical_replay_robustness = governance.get("historical_replay_robustness") or {}
+    retrain = governance.get("retrain_decision") or {}
+    governance_lines = [
+        f"- 当前决策：{retrain.get('status', '暂无')}；{retrain.get('action', '')}",
+        f"- 表现监控：{performance.get('plain', '暂无足够复盘样本。')}",
+        f"- 数据漂移：{data_drift.get('plain', '暂无足够历史特征用于漂移判断。')}",
+        f"- 预测分布漂移：{prediction_drift.get('plain', '暂无足够信号用于分布判断。')}",
+        f"- 历史回放：{historical_replay.get('plain', '暂无历史回放优化结果。')}",
+        f"- 稳健性检查：{historical_replay_robustness.get('plain', '暂无历史回放稳健性检查结果。')}",
+        f"- 多周期评价明细：`{governance.get('evaluation_ledger_path', '')}`",
+        f"- 治理 JSON：`{governance.get('governance_report_path', '')}`",
+    ]
+    triggers = retrain.get("triggers") or []
+    if triggers:
+        governance_lines.append("- 触发器：" + "；".join(f"{item.get('name', '')}: {item.get('detail', '')}" for item in triggers))
+    else:
+        governance_lines.append("- 触发器：暂无触发式重训信号。")
+    curve_freshness = report.get("curve_freshness") or {}
 
     content = f"""# 每日 DM 更新报告
 
@@ -1636,16 +2770,26 @@ def write_daily_markdown(report: dict, path: str | Path) -> None:
 - 特征文件：`{report.get('features_path', '')}`
 - 数据日期范围：{report.get('data_start', '')} 至 {report.get('data_end', '')}
 - 特征表形状：{report.get('features_shape', '')}
+- 数据新鲜度：{curve_freshness.get('plain', '暂无曲线数据新鲜度检查。')}
 
 ## 预测结果
 
 {chr(10).join(pred_lines)}
+
+## 昨日信号复盘
+
+{chr(10).join(reflection_lines)}
+
+## 模型治理与重训监控
+
+{chr(10).join(governance_lines)}
 
 ## 文件
 
 - 防穿越宽表：`{report.get('wide_path', '')}`
 - 模型就绪表：`{report.get('model_ready_path', '')}`
 - 数据字典：`{report.get('dictionary_path', '')}`
+- 信号账本：`{report.get('signal_ledger_path', '')}`
 - HTML 报告：`{report.get('html_report_path', '')}`
 - JSON 报告：`{report.get('json_report_path', '')}`
 """
@@ -1673,6 +2817,10 @@ def run_daily_dm_update(
     base_url: str | None = None,
     timeout: int = 30,
     strict_predictions: bool = False,
+    signal_reflection: bool = True,
+    reflection_neutral_bp: float = 1.0,
+    model_governance: bool = True,
+    governance_horizons: tuple[int, ...] = (1, 5, 20),
 ) -> dict:
     end_date = end_date or date.today().isoformat()
     paths = build_daily_paths(out_dir, raw_dir=raw_dir, processed_dir=processed_dir, report_dir=report_dir)
@@ -1739,7 +2887,11 @@ def run_daily_dm_update(
             prediction_rows.append({"ok": False, "model_dir": str(model_dir), "error": str(exc), "history_stats": _model_history_stats(model_dir)})
 
     valid_prediction_results = [item["result"] for item in prediction_rows if item.get("ok")]
+    edition_key, edition_name, edition_detail = edition_identity(
+        [str(item.get("model_dir", "")) for item in prediction_rows]
+    )
     market_snapshot = build_market_snapshot(features, valid_prediction_results)
+    curve_freshness = audit_curve_freshness(paths.dictionary_path, features)
 
     report = {
         "run_date": date.today().isoformat(),
@@ -1752,6 +2904,9 @@ def run_daily_dm_update(
         "dictionary_path": str(paths.dictionary_path),
         "model_ready_path": str(paths.model_ready_path),
         "features_path": str(paths.features_path),
+        "signal_ledger_path": str(paths.signal_ledger_path),
+        "signal_evaluation_ledger_path": str(paths.signal_evaluation_ledger_path),
+        "model_governance_report_path": str(paths.model_governance_report_path),
         "json_report_path": str(paths.json_report_path),
         "markdown_report_path": str(paths.markdown_report_path),
         "html_report_path": str(paths.html_report_path),
@@ -1761,8 +2916,44 @@ def run_daily_dm_update(
         "data_start": pd.to_datetime(features["date"]).min().strftime("%Y-%m-%d") if not features.empty else "",
         "data_end": pd.to_datetime(features["date"]).max().strftime("%Y-%m-%d") if not features.empty else "",
         "predictions": prediction_rows,
+        "model_edition": {
+            "key": edition_key,
+            "display_name": edition_name,
+            "detail": edition_detail,
+        },
         "market_snapshot": market_snapshot,
+        "curve_freshness": curve_freshness,
     }
+    report["daily_reflection"] = (
+        update_daily_reflection_journal(
+            report=report,
+            features=features,
+            ledger_path=paths.signal_ledger_path,
+            neutral_bp=reflection_neutral_bp,
+        )
+        if signal_reflection
+        else {"enabled": False, "summary": {"plain": "每日信号复盘已关闭。"}, "latest_evaluations": []}
+    )
+    report["model_governance"] = (
+        update_model_governance(
+            report=report,
+            features=features,
+            signal_ledger_path=paths.signal_ledger_path,
+            evaluation_ledger_path=paths.signal_evaluation_ledger_path,
+            governance_report_path=paths.model_governance_report_path,
+            neutral_bp=reflection_neutral_bp,
+            horizons=governance_horizons,
+        )
+        if model_governance and signal_reflection
+        else {
+            "enabled": False,
+            "plain": "模型治理监控已关闭。",
+            "performance": {},
+            "data_drift": {},
+            "prediction_drift": {},
+            "retrain_decision": {},
+        }
+    )
     with paths.json_report_path.open("w", encoding="utf-8") as fh:
         json.dump(report, fh, ensure_ascii=False, indent=2)
     write_daily_markdown(report, paths.markdown_report_path)

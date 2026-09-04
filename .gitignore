@@ -49,3 +49,4 @@ Thumbs.db
 .DS_Store
 .vscode/
 .idea/
+data/dm_daily_master_curve_2020/reports_*/

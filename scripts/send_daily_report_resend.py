@@ -47,7 +47,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--subject", default="")
     parser.add_argument("--json-report", default=DEFAULT_JSON)
     parser.add_argument("--report", default=DEFAULT_HTML, help="Full HTML report used as the email body.")
-    parser.add_argument("--pdf", default="", help="PDF report to attach.")
+    parser.add_argument("--pdf", action="append", default=[], help="PDF report to attach; repeat for multiple files.")
     parser.add_argument("--attach-html", action="store_true", help="Attach the full HTML report as a file as well.")
     parser.add_argument("--api-key-env", default="RESEND_API_KEY")
     parser.add_argument("--dry-run", action="store_true")
@@ -99,8 +99,8 @@ def build_payload(args: argparse.Namespace) -> dict:
     plain_text = _plain_text_from_html(report_html)
     subject = args.subject or f"信用债AI日报 {date_text}"
     attachments = []
-    if args.pdf:
-        pdf_path = resolve_path(args.pdf)
+    for pdf_arg in args.pdf:
+        pdf_path = resolve_path(pdf_arg)
         if not pdf_path.exists():
             raise FileNotFoundError(f"找不到 PDF 日报：{pdf_path}")
         attachments.append(_attachment(pdf_path))
