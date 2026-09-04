@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -174,7 +175,9 @@ def render_pdf_with_browser(html_report: Path, out_path: Path) -> Path:
                     break
                 previous_size = size
             time.sleep(0.25)
-    if not out_path.exists() or out_path.stat().st_size < 10_000 or out_path.read_bytes()[:5] != b"%PDF-":
+    payload = out_path.read_bytes() if out_path.exists() else b""
+    page_count = len(re.findall(rb"/Type\s*/Page\b", payload))
+    if len(payload) < 10_000 or payload[:5] != b"%PDF-" or page_count < 2:
         raise RuntimeError(f"PDF 未正常生成或文件过小：{out_path}")
     return out_path
 
