@@ -8,6 +8,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
+from email.utils import formataddr, parseaddr
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -83,6 +84,14 @@ def _plain_text_from_html(html: str) -> str:
     return "\n".join(lines[:120])
 
 
+def _with_daily_report_display_name(from_email: str) -> str:
+    """Use the human-readable sender name while preserving the verified address."""
+    _, address = parseaddr(from_email)
+    if not address:
+        return from_email
+    return formataddr(("Daily Report", address))
+
+
 def build_payload(args: argparse.Namespace) -> dict:
     report_path = resolve_path(args.report)
     json_path = resolve_path(args.json_report)
@@ -108,7 +117,7 @@ def build_payload(args: argparse.Namespace) -> dict:
         attachments.append(_attachment(report_path))
 
     return {
-        "from": args.from_email,
+        "from": _with_daily_report_display_name(args.from_email),
         "to": [args.to],
         "subject": subject,
         "text": plain_text,
