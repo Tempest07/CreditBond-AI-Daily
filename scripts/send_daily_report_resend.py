@@ -8,7 +8,7 @@ import re
 import sys
 import urllib.error
 import urllib.request
-from email.utils import formataddr, parseaddr
+from email.utils import parseaddr
 from html.parser import HTMLParser
 from pathlib import Path
 
@@ -18,6 +18,7 @@ from daily_report_utils import load_report, report_date, resolve_path
 RESEND_ENDPOINT = "https://api.resend.com/emails"
 DEFAULT_JSON = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.json"
 DEFAULT_HTML = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.html"
+DAILY_REPORT_FROM = "Daily_Report@tempest07.com"
 
 
 class TextExtractor(HTMLParser):
@@ -84,12 +85,12 @@ def _plain_text_from_html(html: str) -> str:
     return "\n".join(lines[:120])
 
 
-def _with_daily_report_display_name(from_email: str) -> str:
-    """Use the human-readable sender name while preserving the verified address."""
+def _canonical_sender_address(from_email: str) -> str:
+    """Move the Tempest07 sender to the requested stable address."""
     _, address = parseaddr(from_email)
-    if not address:
+    if not address or not address.lower().endswith("@tempest07.com"):
         return from_email
-    return formataddr(("Daily Report", address))
+    return DAILY_REPORT_FROM
 
 
 def build_payload(args: argparse.Namespace) -> dict:
@@ -117,7 +118,7 @@ def build_payload(args: argparse.Namespace) -> dict:
         attachments.append(_attachment(report_path))
 
     return {
-        "from": _with_daily_report_display_name(args.from_email),
+        "from": _canonical_sender_address(args.from_email),
         "to": [args.to],
         "subject": subject,
         "text": plain_text,
