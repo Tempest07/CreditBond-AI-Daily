@@ -47,6 +47,10 @@ def badge(signal: str) -> str:
 
 def build_index(report: dict, has_pdf: bool) -> str:
     date_text = report_date(report)
+    window = ""
+    if report.get("signal_date") and report.get("evaluation_end_date"):
+        window = (f"<p>估值起点 {html.escape(report['valuation_date'])} 日终，"
+                  f"第五个交易日 {html.escape(report['evaluation_end_date'])} 日终。</p>")
     s = summary(report)
     row_html = []
     for row in tenor_rows(report):
@@ -129,6 +133,7 @@ def build_index(report: dict, has_pdf: bool) -> str:
     </div>
     <section>
       <h2>{html.escape(date_text)} 四期限信号</h2>
+      {window}
       <table>
         <thead><tr><th>期限</th><th>数据日</th><th>展示信号</th><th>严格信号</th><th>收益率</th><th>1日</th><th>5日</th><th>20日</th><th>看空</th><th>看多</th><th>震荡</th></tr></thead>
         <tbody>{''.join(row_html)}</tbody>

@@ -15,7 +15,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from creditbond_ai.data import load_scaler, load_wide_dataset
-from creditbond_ai.predict import predict_latest
+from creditbond_ai.predict import predict_latest, read_previous_close_features
+from creditbond_ai.previous_close import PREVIOUS_CLOSE_VERSION
 
 
 def parse_args() -> argparse.Namespace:
@@ -25,7 +26,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--production-models", default="configs/production_models.json")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="cpu")
     parser.add_argument("--out", required=True)
-    parser.add_argument("--probability-atol", type=float, default=1e-7)
+    parser.add_argument("--probability-atol", type=float)
     parser.add_argument("--feature-atol", type=float, default=1e-10)
     parser.add_argument("--require-full-history", action="store_true")
     return parser.parse_args()
@@ -47,6 +48,114 @@ def _probability_vector(result: dict) -> np.ndarray:
 
 def _normalize_path(value: str | Path) -> str:
     return str(value).replace("\\", "/").strip().rstrip("/").lower()
+
+
+def _feature_digest(frame, columns):
+    # Quantize only the raw-value digest. Member inputs have a separate exact
+    # little-endian float32 digest after the installed scaler is applied.
+    values = frame[columns].to_numpy(dtype=np.float64)
+    scaled = np.rint(values * 1e8)
+    if not np.isfinite(scaled).all() or np.abs(scaled).max() >= 2**63:
+        raise ValueError("金本窗口存在缺失、非有限或越界数值。")
+    return hashlib.sha256(scaled.astype("<i8").tobytes(order="C")).hexdigest()
+
+
+def previous_close_receipt(data_path, model_entries, cutoff, device, expected_width=None):
+    import torch
+
+    data = Path(data_path).read_bytes()
+    frame = read_previous_close_features(data)
+    if cutoff is not None:
+        frame = frame[frame.date <= cutoff]
+    frame = frame.tail(60)
+    if len(frame) != 60:
+        raise ValueError("金本比较需要完整60日窗口。")
+    dates = frame.date.dt.strftime("%Y-%m-%d").tolist()
+    columns = sorted(c for c in frame if c != "date")
+    input_sha = hashlib.sha256(data).hexdigest()
+    models = []
+    for edition, directory in model_entries:
+        checkpoint_path = directory / "model.pt"
+        scaler_path = directory / "scaler.joblib"
+        checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+        cols = checkpoint["feature_cols"]
+        if expected_width is not None and expected_width != len(cols):
+            raise ValueError(f"{directory} 与清单指定的{expected_width}列契约不匹配。")
+        saved_cols = (directory / "feature_cols.txt").read_text(encoding="utf-8-sig").splitlines()
+        if saved_cols != list(cols):
+            raise ValueError(f"{directory} 的字段顺序与检查点不一致。")
+        prediction = predict_latest(directory, data_path, device_name=device,
+                                    inference_feature_spec_version=PREVIOUS_CLOSE_VERSION, valuation_date=dates[-1])
+        if prediction["features_sha256"] != input_sha:
+            raise ValueError("金本校验期间标准输入发生变化。")
+        models.append({
+            "edition": edition, "model_dir": directory.as_posix(),
+            "feature_count": len(cols), "checkpoint_feature_spec_version": checkpoint.get("feature_spec_version"),
+            "model_sha256": hashlib.sha256(checkpoint_path.read_bytes()).hexdigest(),
+            "scaler_sha256": hashlib.sha256(scaler_path.read_bytes()).hexdigest(),
+            "feature_order_sha256": hashlib.sha256("\n".join(cols).encode()).hexdigest(),
+            "scaled_window_sha256": prediction["scaled_window_sha256"],
+            "probabilities": _probability_vector(prediction).tolist(),
+        })
+    return {"format": "previous-close-reference-v1", "feature_spec_version": PREVIOUS_CLOSE_VERSION,
+            "device": device, "dates": dates, "feature_count": len(columns),
+            "feature_schema_sha256": hashlib.sha256("\n".join(columns).encode()).hexdigest(),
+            "quantized_features_sha256": _feature_digest(frame, columns), "models": models}
+
+
+def validate_previous_close(args, manifest, entries, errors):
+    from creditbond_ai.training import choose_device
+
+    device = choose_device(args.device).type
+    width = manifest.get("checkpoint_feature_count")
+    reference_path = Path(args.reference)
+    if reference_path.suffix.lower() == ".json":
+        if args.require_full_history:
+            raise ValueError("压缩金本仅覆盖固定的60日窗口。")
+        reference = json.loads(reference_path.read_text(encoding="utf-8-sig"))
+        if reference["device"] != device:
+            raise ValueError(f"金本在{reference['device']}生成，实际验证后端为{device}。")
+    else:
+        if args.require_full_history:
+            reference_frame = read_previous_close_features(reference_path.read_bytes())
+            canonical_frame = read_previous_close_features(Path(args.canonical).read_bytes())
+            history = canonical_frame[canonical_frame.date <= reference_frame.date.max()]
+            columns = sorted(c for c in reference_frame if c != "date")
+            if (history.date.tolist() != reference_frame.date.tolist()
+                    or _feature_digest(history, columns) != _feature_digest(reference_frame, columns)):
+                errors.append("完整历史日期或特征值不符。")
+        reference = previous_close_receipt(reference_path, entries, None, device, width)
+    out = previous_close_receipt(args.canonical, entries, reference["dates"][-1], device, width)
+    for key in ("format", "feature_spec_version", "dates", "feature_count", "feature_schema_sha256", "quantized_features_sha256"):
+        if reference[key] != out[key]:
+            errors.append(f"前收盘金本的 {key} 不符。")
+    reference_models = {item["model_dir"]: item for item in reference["models"]}
+    if set(reference_models) != {item["model_dir"] for item in out["models"]} or len(reference["models"]) != 24:
+        errors.append("金本与现行24个成员清单不一致。")
+    # CPU math libraries on different machines may differ by a few ulps.
+    atol = args.probability_atol if args.probability_atol is not None else 2e-5
+    max_delta = 0.0
+    for member in out["models"]:
+        expected = reference_models.get(member["model_dir"])
+        if expected is None:
+            continue
+        for key in ("edition", "feature_count", "checkpoint_feature_spec_version", "model_sha256",
+                    "scaler_sha256", "feature_order_sha256", "scaled_window_sha256"):
+            if member[key] != expected[key]:
+                errors.append(f"{member['model_dir']} 的 {key} 不符。")
+        actual, gold = [np.asarray(item["probabilities"]) for item in (member, expected)]
+        delta = float(np.max(np.abs(actual - gold)))
+        max_delta = max(max_delta, delta)
+        if not np.isfinite(delta) or delta > atol or np.argmax(actual) != np.argmax(gold):
+            errors.append(f"{member['model_dir']} 同后端金本概率或最大概率类别不符。")
+    out.update(passed=not errors, canonical=str(args.canonical), reference=str(reference_path),
+               comparison_cutoff=reference["dates"][-1], checkpoint_count=len(out["models"]),
+               max_probability_abs_diff=max_delta, probability_atol=atol, errors=errors)
+    output_path = Path(args.out)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(out, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps({k:v for k,v in out.items() if k not in ("models", "dates")}, ensure_ascii=False, indent=2))
+    return 0 if out["passed"] else 2
 
 
 def main() -> int:
@@ -71,6 +180,11 @@ def main() -> int:
             model_entries.append((str(edition.get("key", "")), path))
     if len(model_entries) != 24:
         errors.append(f"checkpoint 总数为 {len(model_entries)}，预期 24。")
+
+    if manifest.get("feature_spec_version") == PREVIOUS_CLOSE_VERSION:
+        return validate_previous_close(args, manifest, model_entries, errors)
+    if args.probability_atol is None:
+        args.probability_atol = 1e-7
 
     canonical = load_wide_dataset(args.canonical).replace([np.inf, -np.inf], np.nan).ffill().dropna(how="any")
     reference = load_wide_dataset(args.reference).replace([np.inf, -np.inf], np.nan).ffill().dropna(how="any")

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -9,14 +10,19 @@ import numpy as np
 import pandas as pd
 
 from .daily_reflection import (
+    LABELS,
+    PREVIOUS_CLOSE_SPEC,
     _actual_direction,
     _classify_reflection_result,
     _column_or_default,
     _jsonable,
     _prediction_direction,
     _text,
-    _value_on,
+    _validate_valuation_features,
+    _verify_ledger_identity,
+    protocol_ledger_path,
 )
+from .interbank_calendar import InterbankCalendarError, interbank_session_offset
 
 
 DEFAULT_HORIZONS = (1, 5, 20)
@@ -43,7 +49,7 @@ def _load_csv(path: str | Path) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame()
     try:
-        return pd.read_csv(path, encoding="utf-8-sig")
+        return pd.read_csv(path, encoding="utf-8-sig", float_precision="round_trip")
     except pd.errors.EmptyDataError:
         return pd.DataFrame()
 
@@ -114,6 +120,9 @@ def _evaluation_reason(
         f"T+{horizon_days}复盘：信号日为{_text(signal.get('prediction_date', ''))}，评价日为{realized_date}。",
         f"信号按“{predicted_direction}”评价，实际收益率变化{_fmt_bp(change_bp)}，实际方向为“{actual_direction}”。",
     ]
+    if signal.get("feature_spec_version") == PREVIOUS_CLOSE_SPEC:
+        pieces[0] = (f"发报日 {signal['signal_date']}，前收盘估值日 {signal['valuation_date']}，"
+                     f"H{horizon_days}估值终点 {realized_date}。")
     if driver:
         pieces.append(f"本次更像是{driver}。")
     if result == "基本对":
@@ -160,10 +169,23 @@ def build_multi_horizon_evaluations(
         target_col = _text(signal.get("target_col", ""))
         if not signal_id or not prediction_date or not target_col:
             continue
+        previous_close = signal.get("feature_spec_version") == PREVIOUS_CLOSE_SPEC
         for horizon in horizons:
             threshold = float(neutral_bp) * math.sqrt(horizon)
+            label_fields = {}
+            if previous_close:
+                label_fields = {
+                    key: signal[key] for key in
+                    ("feature_spec_version", "model_edition_key", "signal_date", "valuation_date", "evaluation_end_date")
+                }
+                label_fields["label_basis"] = f"H{horizon}启发式噪声阈值"
+                if horizon == 5:
+                    theta = _num(signal.get("theta_yield_percentage_points"))
+                    threshold = theta * 100
+                    label_fields.update(label_basis="H5训练三分类阈值", theta_yield_percentage_points=theta)
             evaluation_id = f"{signal_id}|T+{horizon}"
             base = {
+                **label_fields,
                 "evaluation_id": evaluation_id,
                 "signal_id": signal_id,
                 "horizon_days": int(horizon),
@@ -183,9 +205,25 @@ def build_multi_horizon_evaluations(
                 "prob_range": _num(signal.get("prob_range", np.nan)),
                 "model_count": int(_num(signal.get("model_count", 0), 0)),
                 "neutral_bp": threshold,
-                "governance_version": GOVERNANCE_VERSION,
+                "governance_version": 2 if previous_close else GOVERNANCE_VERSION,
             }
-            realized_date = cached_date_after(prediction_date, horizon)
+            if previous_close:
+                try:
+                    realized_date = interbank_session_offset(date.fromisoformat(prediction_date), horizon).isoformat()
+                except InterbankCalendarError:
+                    # A long diagnostic horizon may extend beyond the published year.
+                    # H5 is part of the report contract and must be verifiable.
+                    if horizon == 5:
+                        raise
+                    realized_date = ""
+                if horizon == 5 and realized_date != signal["evaluation_end_date"]:
+                    raise ValueError("复盘账本记录的H5终点与交易日历不一致")
+                if horizon == 5 and (not np.isfinite(theta) or theta < 0):
+                    records.append({**base, "status": "threshold_unavailable", "evaluated_on": "", "realized_date": "",
+                                    "reflection_result": "", "reflection_reason": "成员缺少一致的H5训练阈值"})
+                    continue
+            else:
+                realized_date = cached_date_after(prediction_date, horizon)
             if not realized_date or target_col not in features.columns:
                 records.append({**base, "status": "pending", "evaluated_on": "", "realized_date": "", "reflection_result": ""})
                 continue
@@ -195,7 +233,16 @@ def build_multi_horizon_evaluations(
                 records.append({**base, "status": "pending", "evaluated_on": "", "realized_date": "", "reflection_result": ""})
                 continue
             change_bp = (end_value - start_value) * 100.0
-            actual_direction = _actual_direction(change_bp, threshold)
+            if previous_close and horizon == 5:
+                # Compare in the original training unit before converting to basis points.
+                actual_direction = _actual_direction(end_value - start_value, theta)
+                raw_probs = [base[key] for key in ("prob_bearish", "prob_bullish", "prob_range")]
+                if not np.isfinite(raw_probs).all():
+                    raise ValueError("H5三类原始概率缺失")
+                model_class = LABELS[int(np.argmax(raw_probs))]
+                base.update(predicted_model_class=model_class, model_class_hit=model_class == actual_direction)
+            else:
+                actual_direction = _actual_direction(change_bp, threshold)
             predicted_direction = _prediction_direction(signal)
             result = _classify_reflection_result(signal, predicted_direction, actual_direction)
             treasury_change_bp = np.nan
@@ -262,6 +309,10 @@ def performance_monitor(evaluations: pd.DataFrame) -> dict:
                 "wrong_count": int(_column_or_default(group, "reflection_result").astype(str).eq("错了").sum()),
             }
         )
+        if "label_basis" in group and group["label_basis"].notna().all():
+            rows[-1]["label_basis"] = group["label_basis"].iloc[0]
+            if int(horizon) == 5:
+                rows[-1]["model_three_class_accuracy"] = float(group["model_class_hit"].mean())
     rows = sorted(rows, key=lambda item: item["horizon_days"])
     main = next((item for item in rows if item["horizon_days"] == 5), rows[0] if rows else None)
     if not main:
@@ -269,6 +320,8 @@ def performance_monitor(evaluations: pd.DataFrame) -> dict:
     else:
         rate = main["recent_success_rate"] if main["recent_success_rate"] is not None else main["success_rate"]
         plain = f"T+{main['horizon_days']}近期兑现/基本兑现率为{rate:.1%}，样本数{main['recent_count']}。"
+        if "model_three_class_accuracy" in main:
+            plain += f"H5按训练阈值的累计三类命中率为{main['model_three_class_accuracy']:.1%}，样本数{main['evaluated_count']}。"
     return {"has_data": bool(len(evaluated)), "plain": plain, "by_horizon": rows}
 
 
@@ -536,9 +589,22 @@ def update_model_governance(
     neutral_bp: float = 1.0,
     horizons: tuple[int, ...] = DEFAULT_HORIZONS,
 ) -> dict:
+    protocol = report.get("feature_spec_version")
+    signal_ledger_path = protocol_ledger_path(signal_ledger_path, protocol)
+    evaluation_ledger_path = protocol_ledger_path(evaluation_ledger_path, protocol)
+    governance_report_path = protocol_ledger_path(governance_report_path, protocol)
+    _validate_valuation_features(features, report)
     signal_ledger = _load_csv(signal_ledger_path)
+    _verify_ledger_identity(signal_ledger, report)
     evaluations = build_multi_horizon_evaluations(signal_ledger, features, horizons=horizons, neutral_bp=neutral_bp)
-    evaluation_ledger_path = Path(evaluation_ledger_path)
+    if protocol == PREVIOUS_CLOSE_SPEC:
+        archived = _load_csv(evaluation_ledger_path)
+        _verify_ledger_identity(archived, report)
+        if not archived.empty:
+            settled = archived.loc[archived["status"].eq("evaluated")]
+            if not settled.empty:
+                fresh = evaluations[~evaluations["evaluation_id"].isin(settled["evaluation_id"])] if not evaluations.empty else evaluations
+                evaluations = pd.concat([settled, fresh], ignore_index=True)
     evaluation_ledger_path.parent.mkdir(parents=True, exist_ok=True)
     evaluations.to_csv(evaluation_ledger_path, index=False, encoding="utf-8-sig")
 
@@ -546,8 +612,12 @@ def update_model_governance(
     data_drift = data_drift_monitor(features)
     prediction_drift = prediction_drift_monitor(signal_ledger)
     retrain = retrain_decision(performance, data_drift, prediction_drift, evaluations, report)
-    historical_replay = historical_replay_monitor()
-    historical_replay_robustness = historical_replay_robustness_monitor()
+    if protocol == PREVIOUS_CLOSE_SPEC:
+        historical_replay = {"has_data": False, "plain": "新协议的历史回放报告尚未登记。"}
+        historical_replay_robustness = {"has_data": False, "plain": "新协议的历史稳健性报告尚未登记。"}
+    else:
+        historical_replay = historical_replay_monitor()
+        historical_replay_robustness = historical_replay_robustness_monitor()
     current_data_end = _text(report.get("data_end", ""))
     latest = evaluations[
         _column_or_default(evaluations, "status").astype(str).eq("evaluated")
@@ -557,7 +627,10 @@ def update_model_governance(
 
     result = {
         "enabled": True,
-        "version": GOVERNANCE_VERSION,
+        **({"feature_spec_version": protocol,
+            "latest_h5_evaluations": [row for row in latest_records if row["horizon_days"] == 5]}
+           if protocol == PREVIOUS_CLOSE_SPEC else {}),
+        "version": 2 if protocol == PREVIOUS_CLOSE_SPEC else GOVERNANCE_VERSION,
         "evaluation_ledger_path": str(evaluation_ledger_path),
         "governance_report_path": str(governance_report_path),
         "horizons": list(horizons),

@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 import re
@@ -12,7 +14,7 @@ from email.utils import parseaddr
 from html.parser import HTMLParser
 from pathlib import Path
 
-from daily_report_utils import load_report, report_date, resolve_path
+from daily_report_utils import ROOT, load_report, report_date, resolve_path
 
 
 RESEND_ENDPOINT = "https://api.resend.com/emails"
@@ -104,6 +106,8 @@ def build_payload(args: argparse.Namespace) -> dict:
         raise ValueError("缺少发件地址：请设置 RESEND_FROM，或传入 --from-email。")
 
     report = load_report(json_path)
+    if not args.dry_run:
+        validate_issued_artifacts(report, json_path, report_path, [resolve_path(v) for v in args.pdf])
     date_text = report_date(report)
     report_html = _inject_email_css(report_path.read_text(encoding="utf-8"))
     plain_text = _plain_text_from_html(report_html)
@@ -131,8 +135,38 @@ def build_payload(args: argparse.Namespace) -> dict:
     }
 
 
+def validate_issued_artifacts(report: dict, json_path: Path, html_path: Path, pdfs: list[Path]) -> None:
+    """Bind manual and scheduled sends to the same two-edition acceptance receipt."""
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from creditbond_ai.interbank_calendar import is_interbank_trading_day, previous_interbank_trading_day
+
+    signal_day = datetime.now(timezone(timedelta(hours=8))).date()
+    today = signal_day.isoformat()
+    state = json_path.parent.parent / "processed"
+    receipt = load_report(state / "previous_close_delivery.json")
+    live = load_report(state / "previous_close_live_gate.json")
+    if (not is_interbank_trading_day(signal_day) or live["valuation_date"] != previous_interbank_trading_day(signal_day).isoformat()
+            or report.get("signal_date") != today or receipt["signal_date"] != today
+            or not live["passed"] or not live["observation_store_compared"]
+            or live["feature_spec_version"] != "dm-previous-close-v2"
+            or report.get("valuation_date") != live["valuation_date"] or receipt["valuation_date"] != live["valuation_date"]
+            or report.get("features_sha256") != live["features_sha256"] or receipt["features_sha256"] != live["features_sha256"]):
+        raise ValueError("待发送日报日期或数据与当期前收盘验收回执不符。")
+    editions = receipt["editions"]
+    json_hash = hashlib.sha256(json_path.read_bytes()).hexdigest()
+    html_hash = hashlib.sha256(html_path.read_bytes()).hexdigest()
+    if len(editions) != 2 or not any(e["json"] == json_hash and e["html"] == html_hash for e in editions):
+        raise ValueError("邮件正文和报告与双版验收回执不符。")
+    if any(hashlib.sha256(path.read_bytes()).hexdigest() not in {e["pdf"] for e in editions} for path in pdfs):
+        raise ValueError("邮件PDF附件与双版验收回执不符。")
+
+
 def send_with_resend(api_key: str, payload: dict) -> dict:
     data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    issue = next(tag["value"] for tag in payload["tags"] if tag["name"] == "report_date")
+    recipients = sorted(address.strip().casefold() for address in payload["to"])
+    recipient_hash = hashlib.sha256("\n".join(recipients).encode("utf-8")).hexdigest()
     request = urllib.request.Request(
         RESEND_ENDPOINT,
         data=data,
@@ -141,6 +175,7 @@ def send_with_resend(api_key: str, payload: dict) -> dict:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "User-Agent": "creditbond-ai-resend-client/1.0",
+            "Idempotency-Key": f"creditbond-daily/{issue}/{recipient_hash}",
         },
     )
     try:

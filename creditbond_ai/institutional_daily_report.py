@@ -6,6 +6,7 @@ from pathlib import Path
 from typing import Any
 
 from .model_editions import edition_identity
+from .daily_reflection import PREVIOUS_CLOSE_SPEC, h5_review_lines, previous_close_window_text
 
 
 PROBABILITY_LABELS = ("看空", "看多", "震荡")
@@ -237,6 +238,11 @@ def _term_exhibits(report: dict) -> str:
 
 def _reflection_table(report: dict) -> str:
     reflection = report.get("daily_reflection") or {}
+    previous_close = report.get("feature_spec_version") == PREVIOUS_CLOSE_SPEC
+    h5 = ""
+    if previous_close:
+        details = "".join(f"<li>{_e(line)}</li>" for line in h5_review_lines(report))
+        h5 = f"<h3>H5模型三类复盘</h3><ul>{details}</ul><h3>H1启发式短期复盘</h3>"
     rows: list[str] = []
     for item in reflection.get("latest_evaluations") or []:
         result = str(item.get("reflection_result") or "待复盘")
@@ -256,13 +262,14 @@ def _reflection_table(report: dict) -> str:
         rows.append('<tr><td colspan="6" class="empty">暂无到期信号可复盘。</td></tr>')
     summary = reflection.get("summary") or {}
     return f"""
+    {h5}
     <div class="section-lead">
       <strong>{_e(summary.get('plain') or '暂无可复盘样本。')}</strong>
       <span>待复盘 {_e(summary.get('pending_count', 0))} 条 · 本次新增信号 {_e(reflection.get('today_signal_count', 0))} 条</span>
     </div>
     <div class="table-scroll">
       <table>
-        <thead><tr><th>期限</th><th>昨日判断</th><th>实际方向</th><th>收益率变化</th><th>复盘结果</th><th>原因解释</th></tr></thead>
+        <thead><tr><th>期限</th><th>{'当期展示' if previous_close else '昨日判断'}</th><th>实际方向</th><th>收益率变化</th><th>复盘结果</th><th>原因解释</th></tr></thead>
         <tbody>{''.join(rows)}</tbody>
       </table>
     </div>
@@ -378,6 +385,10 @@ def write_institutional_daily_html(
     first_result = prediction_items[0].get("result", {}) if prediction_items else {}
     prediction_date = str(first_result.get("prediction_date") or report.get("data_end") or "")
     horizon = str(first_result.get("horizon_days") or "-")
+    previous_close = report.get("feature_spec_version") == PREVIOUS_CLOSE_SPEC
+    issue_title_date = report["signal_date"] if previous_close else prediction_date
+    window_caption = (previous_close_window_text(report) if previous_close
+                      else f"预测未来 {horizon} 个交易日 · 数据截至 {prediction_date}")
     strict_signal = _strict_signal(report)
     avg = _probabilities(summary.get("avg_probabilities"))
     display_direction = str(summary.get("direction") or "-")
@@ -392,7 +403,7 @@ def write_institutional_daily_html(
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>信用债 AI 每日策略观察｜{_e(prediction_date)}｜{_e(edition)}</title>
+  <title>信用债 AI 每日策略观察｜{_e(issue_title_date)}｜{_e(edition)}</title>
   <style>
     :root {{ --navy:#0a3458; --navy-dark:#072944; --blue:#006bb6; --ink:#111820; --muted:#566575; --line:#cfd7df; --line-dark:#8795a3; --soft:#f2f5f7; --bull:#b4232f; --bear:#087a4f; --range:#8b6a22; --paper:#fff; }}
     * {{ box-sizing:border-box; }}
@@ -481,7 +492,7 @@ def write_institutional_daily_html(
 <div class="page">
   <header class="masthead">
     <div class="masthead-line"><span>信用债策略研究｜每日观察</span><span>{_e(edition)} · {_e(model_family)} · 发布日 {_e(report.get('run_date') or prediction_date)}</span></div>
-    <div class="title-band"><p class="kicker">中国信用债 · 人工智能研究框架</p><h1>{_e(display_title)}</h1><p>预测未来 {_e(horizon)} 个交易日 · 数据截至 {_e(prediction_date)} · 四个期限独立建模、等权观察</p></div>
+    <div class="title-band"><p class="kicker">中国信用债 · 人工智能研究框架</p><h1>{_e(display_title)}</h1><p>{_e(window_caption)} · 四个期限独立建模、等权观察</p></div>
     <div class="executive">
       <div><h2>核心结论</h2><p class="executive-summary">{_e(summary.get('plain') or '暂无综合结论。')}</p><ul class="square-list"><li>综合方向：<strong class="{_tone(display_direction)}">{_e(display_direction)}</strong>，信号强度：{_e(display_strength)}。</li><li>严格信号：<strong>{_e(strict_signal)}</strong>；倾向展示与严格交易口径分开呈现。</li><li>本报告用于研究与决策辅助，不构成自动交易指令。</li></ul></div>
       <aside class="summary-side"><span>综合方向</span><strong class="{_tone(display_direction)}">{_e(display_direction)}</strong><dl><div><dt>看空概率</dt><dd>{_pct(avg.get('看空'))}</dd></div><div><dt>看多概率</dt><dd>{_pct(avg.get('看多'))}</dd></div><div><dt>震荡概率</dt><dd>{_pct(avg.get('震荡'))}</dd></div><div><dt>特征数量</dt><dd>{_e((report.get('features_shape') or ['-', '-'])[1])}</dd></div><div><dt>历史数据</dt><dd>{_e(report.get('data_start'))} 至 {_e(report.get('data_end'))}</dd></div></dl></aside>
@@ -490,7 +501,7 @@ def write_institutional_daily_html(
   </header>
   <main>
     <section class="report-section"><div class="section-title"><div><span>期限观察</span><h2>四个期限的市场走势与模型判断</h2></div><p>纵轴明确标注收益率水平；红色表示对债券价格偏多，绿色表示对债券价格偏空，方向同时以文字和数值呈现。</p></div><div class="exhibit-grid">{_term_exhibits(report)}</div></section>
-    <section class="report-section"><div class="section-title"><div><span>昨日复盘</span><h2>昨日信号是否兑现，以及为什么</h2></div><p>每天用新到数据检验上一期信号，区分方向兑现、主判断兑现但偏向未兑现，以及方向错误。</p></div>{_reflection_table(report)}</section>
+    <section class="report-section"><div class="section-title"><div><span>信号复盘</span><h2>{'五日模型复盘与一日短期观察' if previous_close else '昨日信号是否兑现，以及为什么'}</h2></div></div>{_reflection_table(report)}</section>
     <section class="report-section"><div class="section-title"><div><span>模型治理</span><h2>表现、漂移与重训监控</h2></div><p>主模型不会因单日结果自动替换；候选模型先旁路观察，积累足够样本后再人工批准。</p></div>{_governance_section(report)}</section>
     <section class="report-section"><div class="section-title"><div><span>模型附录</span><h2>本期各模型的名称、概率与历史检验</h2></div><p>{_e(model_family)}；每个期限由三个神经网络结果形成集成判断。</p></div><p class="divergence-note"><strong>模型一致性：</strong>{_e(divergence_text)}</p>{_model_table(report)}</section>
     <section class="report-section"><div class="section-title"><div><span>方法与边界</span><h2>如何阅读这份报告</h2></div></div><div class="method-grid"><div><h3>方向口径</h3><p>“看多”表示模型倾向收益率下行、债券价格受益；“看空”表示模型担心收益率上行、债券价格承压；“震荡”表示当前方向优势不足。展示口径允许出现“震荡偏多/偏空”，严格口径仍按概率与相对优势门槛过滤。</p></div><div><h3>数据口径</h3><p>信用债曲线、国债曲线及宏观金融指标来自 DM 数据库。3年、5年、10年的预测对象为 AAA 中短期票据曲线；20年的预测对象为 AAA+ 中短期票据20年曲线。</p></div></div></section>

@@ -20,7 +20,7 @@ def load_report(path: str | Path) -> dict[str, Any]:
 
 
 def report_date(report: dict[str, Any]) -> str:
-    return str(report.get("data_end") or report.get("end_date") or report.get("run_date") or "")
+    return str(report.get("signal_date") or report.get("data_end") or report.get("end_date") or report.get("run_date") or "")
 
 
 def _finite(value: Any) -> bool:

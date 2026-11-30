@@ -465,6 +465,7 @@ def build_parser() -> argparse.ArgumentParser:
     daily.add_argument("--report-dir", default=None)
     daily.add_argument("--start-date", default=None)
     daily.add_argument("--end-date", default=None)
+    daily.add_argument("--signal-date", default=None, help="北京日报交易日；上一银行间交易日日终为预测起点。")
     daily.add_argument("--freq", default="B")
     daily.add_argument("--fallback-release-lag-days", type=int, default=DEFAULT_FALLBACK_RELEASE_LAG_DAYS)
     daily.add_argument("--model-ready-max-missing-ratio", type=float, default=0.2)
@@ -952,6 +953,7 @@ def main(argv: list[str] | None = None) -> int:
             report_dir=args.report_dir,
             start_date=args.start_date,
             end_date=args.end_date,
+            signal_date=args.signal_date,
             freq=args.freq,
             fallback_release_lag_days=args.fallback_release_lag_days,
             model_ready_max_missing_ratio=args.model_ready_max_missing_ratio,

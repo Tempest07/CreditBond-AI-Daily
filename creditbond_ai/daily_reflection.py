@@ -1,17 +1,113 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from .interbank_calendar import interbank_session_offset, previous_interbank_trading_day
+from .model_editions import EDITION_IDENTITIES
+
 
 LABELS = ["看空", "看多", "震荡"]
 ACTIVE_DIRECTIONS = {"看空", "看多"}
 DEFAULT_NEUTRAL_BP = 1.0
 REFLECTION_VERSION = 2
+PREVIOUS_CLOSE_SPEC = "dm-previous-close-v2"
+
+
+def protocol_ledger_path(path: str | Path, feature_spec_version: str | None) -> Path:
+    path = Path(path)
+    if path.parent.name == PREVIOUS_CLOSE_SPEC and feature_spec_version != PREVIOUS_CLOSE_SPEC:
+        raise ValueError("旧协议不能写入前收盘协议账本目录")
+    if feature_spec_version == PREVIOUS_CLOSE_SPEC and path.parent.name != PREVIOUS_CLOSE_SPEC:
+        return path.parent / PREVIOUS_CLOSE_SPEC / path.name
+    return path
+
+
+def _verify_ledger_identity(ledger: pd.DataFrame, report: dict) -> None:
+    if ledger.empty:
+        return
+    if report.get("feature_spec_version") != PREVIOUS_CLOSE_SPEC:
+        if "feature_spec_version" in ledger and ledger["feature_spec_version"].eq(PREVIOUS_CLOSE_SPEC).any():
+            raise ValueError("旧协议不能读取前收盘协议账本")
+        return
+    for column, value in (("feature_spec_version", PREVIOUS_CLOSE_SPEC),
+                          ("model_edition_key", report["model_edition"]["key"])):
+        if column not in ledger or not ledger[column].eq(value).all():
+            raise ValueError(f"复盘账本与本次日报的 {column} 不一致")
+
+
+def _report_dates(report: dict) -> dict:
+    signal = date.fromisoformat(report["signal_date"])
+    valuation = date.fromisoformat(report["valuation_date"])
+    if report["data_end"] != valuation.isoformat() or previous_interbank_trading_day(signal) != valuation:
+        raise ValueError("日报估值起点必须是发报日前一银行间现券交易日")
+    if interbank_session_offset(valuation, 5).isoformat() != report["evaluation_end_date"]:
+        raise ValueError("日报H5终点与银行间现券交易日历不一致")
+    edition = report["model_edition"]["key"]
+    if edition not in EDITION_IDENTITIES:
+        raise ValueError(f"未知日报模型版本 {edition}")
+    return {
+        "feature_spec_version": PREVIOUS_CLOSE_SPEC,
+        "model_edition_key": edition,
+        "signal_date": signal.isoformat(),
+        "valuation_date": valuation.isoformat(),
+        "evaluation_end_date": report["evaluation_end_date"],
+    }
+
+
+def _member_threshold(report: dict, target: str, count: int) -> float | None:
+    members = [item["result"] for item in report.get("predictions", [])
+               if item.get("ok") and (item.get("result") or {}).get("target_col") == target]
+    if not members or len(members) != count:
+        return None
+    values = [_num(member.get("theta_yield_percentage_points"), np.nan) for member in members]
+    if any(member.get("horizon_days") != 5 for member in members):
+        return None
+    if all(np.isfinite(x) and x >= 0 and x == values[0] for x in values):
+        return values[0]
+    return None
+
+
+def previous_close_window_text(report: dict) -> str:
+    return (f"发报日 {report['signal_date']} · 前收盘估值日 {report['valuation_date']} · "
+            f"第5个银行间交易日 {report['evaluation_end_date']}")
+
+
+def h5_review_lines(report: dict) -> list[str]:
+    """H5 label thresholds and newly settled outcomes, shared by both report formats."""
+    lines = []
+    cutoffs = []
+    for tenor in (report.get("market_snapshot") or {}).get("tenors", []):
+        ensemble = tenor.get("ensemble_prediction") or {}
+        theta = _member_threshold(report, tenor.get("credit_col", ""), ensemble.get("model_count", 0))
+        display = "缺少一致的成员阈值" if theta is None else f"{theta * 100:.6g} bp"
+        cutoffs.append(f"{tenor.get('label', '')} {display}")
+    if cutoffs:
+        lines.append("本期各期限收益率绝对变动的训练阈值为" + "，".join(cutoffs) + "。")
+    governance = report.get("model_governance") or {}
+    rows = governance.get("latest_h5_evaluations", governance.get("latest_multi_horizon_evaluations", []))
+    matured = [row for row in rows if row.get("horizon_days") == 5]
+    for row in matured:
+        lines.append(f"{row['tenor_label']} · 发报日 {row['signal_date']} · 估值起点 {row['valuation_date']} · "
+                     f"第五日终 {row['realized_date']} · 训练阈值 {row['neutral_bp']:.6g} bp · "
+                     f"变动 {_fmt_bp(row['realized_change_bp'])} · 模型三类判断 {row['predicted_model_class']} · "
+                     f"实际 {row['actual_direction']} · {'命中' if row['model_class_hit'] else '未命中'}。")
+    if not matured:
+        lines.append("本期暂无已完成评分的H5记录。")
+    return lines
+
+
+def _validate_valuation_features(features: pd.DataFrame, report: dict) -> None:
+    if report.get("feature_spec_version") != PREVIOUS_CLOSE_SPEC:
+        return
+    dates = _date_series(features)
+    if dates.empty or dates.isna().any() or dates.duplicated().any() or dates.max() != report["valuation_date"]:
+        raise ValueError("估值表必须含唯一日期且结束于日报声明的前一交易日")
 
 
 def _num(value: Any, default: float = 0.0) -> float:
@@ -114,15 +210,26 @@ def build_today_signal_rows(report: dict) -> list[dict]:
     rows: list[dict] = []
     run_date = _text(report.get("run_date", ""))
     prediction_date = _text(report.get("data_end", ""))
+    dates = _report_dates(report) if report.get("feature_spec_version") == PREVIOUS_CLOSE_SPEC else {}
     for tenor in (report.get("market_snapshot") or {}).get("tenors", []) or []:
         ensemble = tenor.get("ensemble_prediction") or {}
         probabilities = ensemble.get("probabilities") or {}
         credit_col = _text(tenor.get("credit_col", ""))
         if not credit_col or not probabilities:
             continue
+        model_count = int(_num(ensemble.get("model_count", 0), 0))
+        signal_id = f"{prediction_date}|{credit_col}"
+        horizon_fields = {}
+        if dates:
+            signal_id = f"{PREVIOUS_CLOSE_SPEC}|{dates['model_edition_key']}|{dates['signal_date']}|{credit_col}"
+            horizon_fields = {
+                "horizon_days": 1, "label_basis": "H1启发式噪声阈值",
+                "theta_yield_percentage_points": _member_threshold(report, credit_col, model_count),
+            }
         rows.append(
             {
-                "signal_id": f"{prediction_date}|{credit_col}",
+                **dates, **horizon_fields,
+                "signal_id": signal_id,
                 "run_date": run_date,
                 "prediction_date": prediction_date,
                 "target_col": credit_col,
@@ -134,7 +241,7 @@ def build_today_signal_rows(report: dict) -> list[dict]:
                 "strict_prediction": _text(ensemble.get("threshold_prediction", "")),
                 "direction_prediction": _text(ensemble.get("direction_prediction", "")),
                 "is_active": bool(ensemble.get("is_active", False)),
-                "model_count": int(_num(ensemble.get("model_count", 0), 0)),
+                "model_count": model_count,
                 "model_dirs": _safe_json(ensemble.get("model_dirs") or []),
                 "prob_bearish": _num(probabilities.get("看空", 0.0)),
                 "prob_bullish": _num(probabilities.get("看多", 0.0)),
@@ -158,7 +265,7 @@ def build_today_signal_rows(report: dict) -> list[dict]:
                 "treasury_change_bp": np.nan,
                 "spread_change_bp": np.nan,
                 "neutral_bp": np.nan,
-                "reflection_version": REFLECTION_VERSION,
+                "reflection_version": 3 if dates else REFLECTION_VERSION,
             }
         )
     return rows
@@ -214,6 +321,9 @@ def _reflection_reason(
     reasons: list[str] = [
         f"昨日信号按“{predicted_direction}”评价，实际次日收益率变化 {_fmt_bp(change_bp)}，实际方向为“{actual_direction}”。"
     ]
+    if row.get("feature_spec_version") == PREVIOUS_CLOSE_SPEC:
+        reasons[0] = (f"发报日 {row['signal_date']}，前收盘估值日 {row['valuation_date']}。"
+                      f"H1启发式复盘按“{predicted_direction}”评价，收益率变化 {_fmt_bp(change_bp)}，实际为“{actual_direction}”。")
     driver_tag, driver_sentence = _driver_text(treasury_change_bp, spread_change_bp)
     if driver_tag:
         tags.append(driver_tag)
@@ -273,7 +383,10 @@ def evaluate_due_signals(ledger: pd.DataFrame, features: pd.DataFrame, neutral_b
         target_col = _text(row.get("target_col", ""))
         if not prediction_date or not target_col or target_col not in features.columns:
             continue
-        realized_date = _next_feature_date(features, prediction_date)
+        if row.get("feature_spec_version") == PREVIOUS_CLOSE_SPEC:
+            realized_date = interbank_session_offset(date.fromisoformat(prediction_date), 1).isoformat()
+        else:
+            realized_date = _next_feature_date(features, prediction_date)
         if not realized_date or (current_date and realized_date > current_date):
             continue
         start_value = _value_on(features, prediction_date, target_col)
@@ -315,7 +428,7 @@ def evaluate_due_signals(ledger: pd.DataFrame, features: pd.DataFrame, neutral_b
         out.loc[idx, "treasury_change_bp"] = treasury_change_bp
         out.loc[idx, "spread_change_bp"] = spread_change_bp
         out.loc[idx, "neutral_bp"] = neutral_bp
-        out.loc[idx, "reflection_version"] = REFLECTION_VERSION
+        out.loc[idx, "reflection_version"] = 3 if row.get("feature_spec_version") == PREVIOUS_CLOSE_SPEC else REFLECTION_VERSION
     return out
 
 
@@ -323,7 +436,7 @@ def _load_ledger(path: Path) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame()
     try:
-        return pd.read_csv(path, encoding="utf-8-sig")
+        return pd.read_csv(path, encoding="utf-8-sig", float_precision="round_trip")
     except pd.errors.EmptyDataError:
         return pd.DataFrame()
 
@@ -350,7 +463,7 @@ def _records_for_report(ledger: pd.DataFrame, current_data_end: str) -> list[dic
         return []
     if current_data_end:
         today_eval = evaluated[_column_or_default(evaluated, "evaluated_on").astype(str).eq(current_data_end)].copy()
-        if not today_eval.empty:
+        if not today_eval.empty or _column_or_default(evaluated, "feature_spec_version").eq(PREVIOUS_CLOSE_SPEC).all():
             evaluated = today_eval
     evaluated = evaluated.sort_values(["realized_date", "tenor_label"]).tail(12)
     return evaluated.replace({np.nan: None}).to_dict(orient="records")
@@ -401,10 +514,13 @@ def update_daily_reflection_journal(
     ledger_path: str | Path,
     neutral_bp: float = DEFAULT_NEUTRAL_BP,
 ) -> dict:
-    ledger_path = Path(ledger_path)
+    protocol = report.get("feature_spec_version")
+    ledger_path = protocol_ledger_path(ledger_path, protocol)
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     today_rows = build_today_signal_rows(report)
     ledger = _load_ledger(ledger_path)
+    _verify_ledger_identity(ledger, report)
+    _validate_valuation_features(features, report)
     ledger = _merge_today_rows(ledger, today_rows)
     ledger = evaluate_due_signals(ledger, features, neutral_bp=neutral_bp)
     if not ledger.empty:
@@ -415,6 +531,8 @@ def update_daily_reflection_journal(
     records = _records_for_report(ledger, current_data_end)
     return {
         "enabled": True,
+        **({"feature_spec_version": protocol, "horizon_days": 1, "label_basis": "H1启发式噪声阈值"}
+           if protocol == PREVIOUS_CLOSE_SPEC else {}),
         "neutral_bp": float(neutral_bp),
         "ledger_path": str(ledger_path),
         "today_signal_count": len(today_rows),

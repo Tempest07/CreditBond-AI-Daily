@@ -1,0 +1,433 @@
+{
+  "format": "previous-close-reference-v1",
+  "feature_spec_version": "dm-previous-close-v2",
+  "device": "cpu",
+  "dates": [
+    "2026-06-11",
+    "2026-06-12",
+    "2026-06-15",
+    "2026-06-16",
+    "2026-06-17",
+    "2026-06-18",
+    "2026-06-22",
+    "2026-06-23",
+    "2026-06-24",
+    "2026-06-25",
+    "2026-06-26",
+    "2026-06-29",
+    "2026-06-30",
+    "2026-07-01",
+    "2026-07-02",
+    "2026-07-03",
+    "2026-07-06",
+    "2026-07-07",
+    "2026-07-08",
+    "2026-07-09",
+    "2026-07-10",
+    "2026-07-13",
+    "2026-07-14",
+    "2026-07-15",
+    "2026-07-16",
+    "2026-07-17",
+    "2026-07-20",
+    "2026-07-21",
+    "2026-07-22",
+    "2026-07-23",
+    "2026-07-24",
+    "2026-07-27",
+    "2026-07-28",
+    "2026-07-29",
+    "2026-07-30",
+    "2026-07-31",
+    "2026-08-03",
+    "2026-08-04",
+    "2026-08-05",
+    "2026-08-06",
+    "2026-08-07",
+    "2026-08-10",
+    "2026-08-11",
+    "2026-08-12",
+    "2026-08-13",
+    "2026-08-14",
+    "2026-08-17",
+    "2026-08-18",
+    "2026-08-19",
+    "2026-08-20",
+    "2026-08-21",
+    "2026-08-24",
+    "2026-08-25",
+    "2026-08-26",
+    "2026-08-27",
+    "2026-08-28",
+    "2026-08-31",
+    "2026-09-01",
+    "2026-09-02",
+    "2026-09-03"
+  ],
+  "feature_count": 111,
+  "feature_schema_sha256": "dde5d2144f5da87d55668de82dfc96f7cedbd984c2b7442e07aabd6d7d1148c8",
+  "quantized_features_sha256": "c2ccccf695e1a8b09a3ef6546a7d29ff925a9786d3d8dec6d759f0fd17c613f5",
+  "models": [
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA3Y_h5/01_full_features/gru",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "7b3ca89299c86fc585c3ad37200bc0255fa5ad1d22491221bc7ead26fba7e91b",
+      "scaler_sha256": "a9278af4a934c6ceb7db5a3082a0e76ef535a8a5243cfd06d406ea4752d1d7a7",
+      "feature_order_sha256": "6d61f463a55f9bdde5bed532dcd7550cca8b6d9dad255cc5a8acd1de4332da07",
+      "scaled_window_sha256": "e7cb3e9fd4f91d56dc055210193d5ce5384aae45bbad065eb5e19c44922b4d42",
+      "probabilities": [
+        0.14634668827056885,
+        0.5179674625396729,
+        0.3356858789920807
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA3Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "789e727980aec42a9eb332d987a328f462752a7f18d986df5e7710cf735b4858",
+      "scaler_sha256": "a9278af4a934c6ceb7db5a3082a0e76ef535a8a5243cfd06d406ea4752d1d7a7",
+      "feature_order_sha256": "6d61f463a55f9bdde5bed532dcd7550cca8b6d9dad255cc5a8acd1de4332da07",
+      "scaled_window_sha256": "e7cb3e9fd4f91d56dc055210193d5ce5384aae45bbad065eb5e19c44922b4d42",
+      "probabilities": [
+        0.2491626888513565,
+        0.3839373290538788,
+        0.3668999969959259
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA3Y_h5/01_full_features/transformer",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "e3caf0632931588641e6091838de3b10f0a4b8fa9781cb83c79599c269423072",
+      "scaler_sha256": "a9278af4a934c6ceb7db5a3082a0e76ef535a8a5243cfd06d406ea4752d1d7a7",
+      "feature_order_sha256": "6d61f463a55f9bdde5bed532dcd7550cca8b6d9dad255cc5a8acd1de4332da07",
+      "scaled_window_sha256": "e7cb3e9fd4f91d56dc055210193d5ce5384aae45bbad065eb5e19c44922b4d42",
+      "probabilities": [
+        0.1637624204158783,
+        0.4780868887901306,
+        0.3581506609916687
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA5Y_h5/01_full_features/gru",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "8160a1ea8624bda7880a86f5ccc8fb772adf845375447c1bb9788dee1052b03e",
+      "scaler_sha256": "155d0ca4f34c83fa75e8dcfe6e959afa429a8a4ad3acf56e3ff9cdbfa281c265",
+      "feature_order_sha256": "bef8959386729974c8f177504c93a73457b367aebf53d5575829396eb22e0f2a",
+      "scaled_window_sha256": "fd9b6b79b296c5102d33ba37333fcc25b9d63071783a20ceae63772d3499ba06",
+      "probabilities": [
+        0.09389472752809525,
+        0.6924847364425659,
+        0.21362046897411346
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA5Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "e66a428f65b4cd9836c322710ec0a6bd196b30f47a910fb6e8113200070aa290",
+      "scaler_sha256": "155d0ca4f34c83fa75e8dcfe6e959afa429a8a4ad3acf56e3ff9cdbfa281c265",
+      "feature_order_sha256": "bef8959386729974c8f177504c93a73457b367aebf53d5575829396eb22e0f2a",
+      "scaled_window_sha256": "fd9b6b79b296c5102d33ba37333fcc25b9d63071783a20ceae63772d3499ba06",
+      "probabilities": [
+        0.1799573302268982,
+        0.35599347949028015,
+        0.4640491306781769
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA5Y_h5/01_full_features/transformer",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "ea622691722dce151cdfad3e8f53d64a2df22a5430acf8cb90616b439ca68739",
+      "scaler_sha256": "155d0ca4f34c83fa75e8dcfe6e959afa429a8a4ad3acf56e3ff9cdbfa281c265",
+      "feature_order_sha256": "bef8959386729974c8f177504c93a73457b367aebf53d5575829396eb22e0f2a",
+      "scaled_window_sha256": "fd9b6b79b296c5102d33ba37333fcc25b9d63071783a20ceae63772d3499ba06",
+      "probabilities": [
+        0.03814215213060379,
+        0.7271616458892822,
+        0.23469612002372742
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA10Y_h5/01_full_features/gru",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "724b82f78aaf430752eb053dbba64d46a25e54cea62bb23648783f929539a7d1",
+      "scaler_sha256": "a97c0f7a83690ec1f942991ea0c0f905076ce39d394bdfc81f54e9987e7d05b7",
+      "feature_order_sha256": "fe3281820dec58be5c998d06ea121831769ae326d779cb53d654ccbd6fa1244b",
+      "scaled_window_sha256": "f6d72ef32b6c7c639304ec770324c2fe2bf420d6d987a3f7b9d5476892fd8294",
+      "probabilities": [
+        0.10984364151954651,
+        0.7239479422569275,
+        0.16620835661888123
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA10Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "f9aa6d7842e67a88a69eaae89bfa9a7621855563538790377304ff58abce96c6",
+      "scaler_sha256": "a97c0f7a83690ec1f942991ea0c0f905076ce39d394bdfc81f54e9987e7d05b7",
+      "feature_order_sha256": "fe3281820dec58be5c998d06ea121831769ae326d779cb53d654ccbd6fa1244b",
+      "scaled_window_sha256": "f6d72ef32b6c7c639304ec770324c2fe2bf420d6d987a3f7b9d5476892fd8294",
+      "probabilities": [
+        0.2334316521883011,
+        0.4492325782775879,
+        0.31733572483062744
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAA10Y_h5/01_full_features/transformer",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "29645e5416b17ccc2f6deca5fa9a1ef730d9cf958bd6e254a1324a52e9b1d40c",
+      "scaler_sha256": "a97c0f7a83690ec1f942991ea0c0f905076ce39d394bdfc81f54e9987e7d05b7",
+      "feature_order_sha256": "fe3281820dec58be5c998d06ea121831769ae326d779cb53d654ccbd6fa1244b",
+      "scaled_window_sha256": "f6d72ef32b6c7c639304ec770324c2fe2bf420d6d987a3f7b9d5476892fd8294",
+      "probabilities": [
+        0.16534578800201416,
+        0.4974059462547302,
+        0.3372482657432556
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAAp20Y_h5/01_full_features/gru",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "3c5638ec976ccedddb0c8431895d33c2cf60352b5a274d1ddf4b0e954e7e4f72",
+      "scaler_sha256": "ec65638fd3f0b4e0b2944f00bace46f304f4b4512b8dedfeece0bc72d91e008a",
+      "feature_order_sha256": "2a33876bc9f366f562946d04478cd8044a3d2bb28311e1f9f79455ddb1a67ebf",
+      "scaled_window_sha256": "815f983dc67106dc4fc3be26285781140757e07fcea6c233afffd6cb91ff4d12",
+      "probabilities": [
+        0.17562273144721985,
+        0.5540431141853333,
+        0.2703340947628021
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAAp20Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "3d65ecf7d2653631672e3c8fc2a53f6f2ce13e8add2ffe1ee1895ca624157f4c",
+      "scaler_sha256": "ec65638fd3f0b4e0b2944f00bace46f304f4b4512b8dedfeece0bc72d91e008a",
+      "feature_order_sha256": "2a33876bc9f366f562946d04478cd8044a3d2bb28311e1f9f79455ddb1a67ebf",
+      "scaled_window_sha256": "815f983dc67106dc4fc3be26285781140757e07fcea6c233afffd6cb91ff4d12",
+      "probabilities": [
+        0.4473176598548889,
+        0.28368473052978516,
+        0.26899757981300354
+      ]
+    },
+    {
+      "edition": "multi_model",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/old_family/curve_2020_AAAp20Y_h5/01_full_features/transformer",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "2fd5b0ef1f8d73d9e9feb44f54d39a2d63e510f90b9380afe4a53a3f2da01519",
+      "scaler_sha256": "ec65638fd3f0b4e0b2944f00bace46f304f4b4512b8dedfeece0bc72d91e008a",
+      "feature_order_sha256": "2a33876bc9f366f562946d04478cd8044a3d2bb28311e1f9f79455ddb1a67ebf",
+      "scaled_window_sha256": "815f983dc67106dc4fc3be26285781140757e07fcea6c233afffd6cb91ff4d12",
+      "probabilities": [
+        0.26927247643470764,
+        0.38191038370132446,
+        0.3488171100616455
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2025/curve_2020_AAA3Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "1e88fd73521d38380a4a3c20b8a8aa0aafef4a234a6b67157aeef7a4a725731a",
+      "scaler_sha256": "a9278af4a934c6ceb7db5a3082a0e76ef535a8a5243cfd06d406ea4752d1d7a7",
+      "feature_order_sha256": "6d61f463a55f9bdde5bed532dcd7550cca8b6d9dad255cc5a8acd1de4332da07",
+      "scaled_window_sha256": "e7cb3e9fd4f91d56dc055210193d5ce5384aae45bbad065eb5e19c44922b4d42",
+      "probabilities": [
+        0.18079088628292084,
+        0.4232196509838104,
+        0.3959895074367523
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2026/curve_2020_AAA3Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "9af2c955816c56476e236d17571eba8a6d1b75239131473cc5c24f651aded809",
+      "scaler_sha256": "a9278af4a934c6ceb7db5a3082a0e76ef535a8a5243cfd06d406ea4752d1d7a7",
+      "feature_order_sha256": "6d61f463a55f9bdde5bed532dcd7550cca8b6d9dad255cc5a8acd1de4332da07",
+      "scaled_window_sha256": "e7cb3e9fd4f91d56dc055210193d5ce5384aae45bbad065eb5e19c44922b4d42",
+      "probabilities": [
+        0.19310547411441803,
+        0.4544793963432312,
+        0.3524151146411896
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2027/curve_2020_AAA3Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "14e6d7af7ff42c02e7bcbba648ae9c4095d4832bce572238279bed0c46a9844a",
+      "scaler_sha256": "a9278af4a934c6ceb7db5a3082a0e76ef535a8a5243cfd06d406ea4752d1d7a7",
+      "feature_order_sha256": "6d61f463a55f9bdde5bed532dcd7550cca8b6d9dad255cc5a8acd1de4332da07",
+      "scaled_window_sha256": "e7cb3e9fd4f91d56dc055210193d5ce5384aae45bbad065eb5e19c44922b4d42",
+      "probabilities": [
+        0.28734588623046875,
+        0.18609833717346191,
+        0.5265557765960693
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2025/curve_2020_AAA5Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "f8881c88785c4ede4617a7646c71c9983d679bed63be0ce5d064e4d6910db1de",
+      "scaler_sha256": "155d0ca4f34c83fa75e8dcfe6e959afa429a8a4ad3acf56e3ff9cdbfa281c265",
+      "feature_order_sha256": "bef8959386729974c8f177504c93a73457b367aebf53d5575829396eb22e0f2a",
+      "scaled_window_sha256": "fd9b6b79b296c5102d33ba37333fcc25b9d63071783a20ceae63772d3499ba06",
+      "probabilities": [
+        0.16880936920642853,
+        0.4158518612384796,
+        0.41533878445625305
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2026/curve_2020_AAA5Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "180a89e9ae33bf1ceca8a730531157bcc06a5822465e2a227514a179f4915e33",
+      "scaler_sha256": "155d0ca4f34c83fa75e8dcfe6e959afa429a8a4ad3acf56e3ff9cdbfa281c265",
+      "feature_order_sha256": "bef8959386729974c8f177504c93a73457b367aebf53d5575829396eb22e0f2a",
+      "scaled_window_sha256": "fd9b6b79b296c5102d33ba37333fcc25b9d63071783a20ceae63772d3499ba06",
+      "probabilities": [
+        0.19966267049312592,
+        0.38480910658836365,
+        0.415528267621994
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2027/curve_2020_AAA5Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "227d2267bb1be082af00a18e7daa47938dc4460db55781cb2b3b8b5c3993e2c6",
+      "scaler_sha256": "155d0ca4f34c83fa75e8dcfe6e959afa429a8a4ad3acf56e3ff9cdbfa281c265",
+      "feature_order_sha256": "bef8959386729974c8f177504c93a73457b367aebf53d5575829396eb22e0f2a",
+      "scaled_window_sha256": "fd9b6b79b296c5102d33ba37333fcc25b9d63071783a20ceae63772d3499ba06",
+      "probabilities": [
+        0.24861492216587067,
+        0.3053997755050659,
+        0.4459852874279022
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2025/curve_2020_AAA10Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "6336ba179d38bd26960d54fc78ddeab0d8397ed334f251ca5eb2867b57b530e9",
+      "scaler_sha256": "a97c0f7a83690ec1f942991ea0c0f905076ce39d394bdfc81f54e9987e7d05b7",
+      "feature_order_sha256": "fe3281820dec58be5c998d06ea121831769ae326d779cb53d654ccbd6fa1244b",
+      "scaled_window_sha256": "f6d72ef32b6c7c639304ec770324c2fe2bf420d6d987a3f7b9d5476892fd8294",
+      "probabilities": [
+        0.1516205221414566,
+        0.4722588360309601,
+        0.3761206865310669
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2026/curve_2020_AAA10Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "5774eb898acb1c0c08759f5ad5647d8ffb01783945946905c6390bdccf8ca144",
+      "scaler_sha256": "a97c0f7a83690ec1f942991ea0c0f905076ce39d394bdfc81f54e9987e7d05b7",
+      "feature_order_sha256": "fe3281820dec58be5c998d06ea121831769ae326d779cb53d654ccbd6fa1244b",
+      "scaled_window_sha256": "f6d72ef32b6c7c639304ec770324c2fe2bf420d6d987a3f7b9d5476892fd8294",
+      "probabilities": [
+        0.11946157366037369,
+        0.631463348865509,
+        0.2490750402212143
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2027/curve_2020_AAA10Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "27dcd868aabe31d4457adb23085e0c3d9b53365181190dbc213007e9821edda7",
+      "scaler_sha256": "a97c0f7a83690ec1f942991ea0c0f905076ce39d394bdfc81f54e9987e7d05b7",
+      "feature_order_sha256": "fe3281820dec58be5c998d06ea121831769ae326d779cb53d654ccbd6fa1244b",
+      "scaled_window_sha256": "f6d72ef32b6c7c639304ec770324c2fe2bf420d6d987a3f7b9d5476892fd8294",
+      "probabilities": [
+        0.26115596294403076,
+        0.35175880789756775,
+        0.3870851993560791
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2025/curve_2020_AAAp20Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "772695d66a3627beae57a788e4f56f590daae203d6388726faddcab249f85fbd",
+      "scaler_sha256": "ec65638fd3f0b4e0b2944f00bace46f304f4b4512b8dedfeece0bc72d91e008a",
+      "feature_order_sha256": "2a33876bc9f366f562946d04478cd8044a3d2bb28311e1f9f79455ddb1a67ebf",
+      "scaled_window_sha256": "815f983dc67106dc4fc3be26285781140757e07fcea6c233afffd6cb91ff4d12",
+      "probabilities": [
+        0.33715179562568665,
+        0.4197075664997101,
+        0.2431405633687973
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2026/curve_2020_AAAp20Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "42af2545284702bea46ca5cf890afbfb1335afc31b30ba0a315ebcc58b005c4d",
+      "scaler_sha256": "ec65638fd3f0b4e0b2944f00bace46f304f4b4512b8dedfeece0bc72d91e008a",
+      "feature_order_sha256": "2a33876bc9f366f562946d04478cd8044a3d2bb28311e1f9f79455ddb1a67ebf",
+      "scaled_window_sha256": "815f983dc67106dc4fc3be26285781140757e07fcea6c233afffd6cb91ff4d12",
+      "probabilities": [
+        0.22130732238292694,
+        0.4741217792034149,
+        0.3045709729194641
+      ]
+    },
+    {
+      "edition": "single_model_multi_seed",
+      "model_dir": "models/retraining_2017_comparison/extended_2017/new_tcn_seed2027/curve_2020_AAAp20Y_h5/01_full_features/tcn",
+      "feature_count": 108,
+      "checkpoint_feature_spec_version": null,
+      "model_sha256": "3eabbd3f150930e2528f6c8642ff6ec4feb620bc779cca1b363c6e841e566f1a",
+      "scaler_sha256": "ec65638fd3f0b4e0b2944f00bace46f304f4b4512b8dedfeece0bc72d91e008a",
+      "feature_order_sha256": "2a33876bc9f366f562946d04478cd8044a3d2bb28311e1f9f79455ddb1a67ebf",
+      "scaled_window_sha256": "815f983dc67106dc4fc3be26285781140757e07fcea6c233afffd6cb91ff4d12",
+      "probabilities": [
+        0.31684744358062744,
+        0.23220033943653107,
+        0.4509522318840027
+      ]
+    }
+  ],
+  "source_sha256": "f485b18d1d32c4f8f7f221eabafbbbb4586c95bb5c8218b82cbb9d8b225d2c0d"
+}

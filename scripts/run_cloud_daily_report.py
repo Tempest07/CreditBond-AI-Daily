@@ -6,15 +6,16 @@ import json
 import os
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import numpy as np
 
-from trading_day import is_trading_day, load_holidays, previous_trading_day
-
-
 ROOT = Path(__file__).absolute().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0,str(ROOT))
+from creditbond_ai.interbank_calendar import is_interbank_trading_day, previous_interbank_trading_day, interbank_session_offset
+from creditbond_ai.previous_close import PREVIOUS_CLOSE_VERSION, CURVE_IDS
 REQUIRED_TENORS = ("3年", "5年", "10年", "20年")
 
 
@@ -31,19 +32,18 @@ def configure_console_encoding() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Run the cloud-friendly daily credit-bond AI report pipeline.")
-    parser.add_argument("--today", default=date.today().isoformat())
-    parser.add_argument("--same-day", action="store_true", help="Use today's date as data end. Default is previous trading day.")
-    parser.add_argument("--holiday-file", default="configs/china_market_holidays.csv")
+    parser.add_argument("--today", default=datetime.now(timezone(timedelta(hours=8))).date().isoformat())
     parser.add_argument("--production-models", default="configs/production_models.json")
     parser.add_argument("--out-dir", default="data/dm_daily_master_curve_2020")
     parser.add_argument("--site-dir", default="output/site")
+    parser.add_argument("--pdf-dir", default="output/daily_reports")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="cpu")
     parser.add_argument("--start-date", default="2020-01-01")
     parser.add_argument("--full-refresh", action="store_true")
     parser.add_argument("--skip-fetch", action="store_true")
     parser.add_argument("--skip-email", action="store_true")
     parser.add_argument("--dry-run-email", action="store_true")
-    parser.add_argument("--canonical-golden", default="configs/canonical_input_golden_2026-09-03.csv")
+    parser.add_argument("--canonical-golden", default="configs/previous_close_golden_2026-09-03.json")
     return parser.parse_args()
 
 
@@ -110,6 +110,38 @@ def file_sha256(path: str | Path) -> str:
     return digest.hexdigest()
 
 
+def validate_previous_close_report(report: dict, signal_day: date, input_hash: str) -> None:
+    valuation = previous_interbank_trading_day(signal_day)
+    target = valuation.isoformat()
+    expected = {"run_date":signal_day.isoformat(),"signal_date":signal_day.isoformat(),
+                "data_end":target,"end_date":target,"valuation_date":target,
+                "evaluation_end_date":interbank_session_offset(valuation,5).isoformat(),
+                "feature_spec_version":PREVIOUS_CLOSE_VERSION,"features_sha256":input_hash}
+    for field,value in expected.items():
+        if report.get(field) != value:
+            raise ValueError(f"实发门禁：{field} 应为 {value}，实际为 {report.get(field)}")
+    audit = report["canonical_report"]
+    witnesses = audit["input_curves"]
+    if set(witnesses) != set(CURVE_IDS) or audit["valuation_date"] != target:
+        raise ValueError("日终输入来源不完整。")
+    for source in witnesses.values():
+        if source["valuation_date"] != target or not np.isclose(
+            source["value"], source["raw_latest_value"], rtol=0, atol=1e-10
+        ) or not np.isfinite(source["value"]):
+            raise ValueError(f"{source['column']}与{target}原始日终不一致。")
+    by_col={s["column"]:s["value"] for s in witnesses.values()}
+    for term in report["market_snapshot"]["tenors"]:
+        if term["latest_date"] != target or not np.isclose(
+            term["latest_yield"], by_col[term["credit_col"]], rtol=0, atol=1e-10
+        ):
+            raise ValueError(f"{term['label']} 展示值与实际日终不一致。")
+    for member in report["predictions"]:
+        result=member["result"]
+        if (result.get("feature_spec_version")!=PREVIOUS_CLOSE_VERSION or result["prediction_date"]!=target or
+                result.get("features_sha256")!=input_hash or not result.get("scaled_window_sha256")):
+            raise ValueError(f"成员预测未绑定到{target}的日终输入。")
+
+
 def validate_report_has_model_data(
     json_report: Path,
     expected_model_count: int,
@@ -162,15 +194,21 @@ def validate_report_has_model_data(
         if len(probability_keys) != 3:
             issues.append(f"{label} 集成概率不是三分类。")
             continue
-        expected_probabilities = np.mean(
-            [[float(item["probabilities"][key]) for key in probability_keys] for item in member_results],
-            axis=0,
+        member_probabilities = np.asarray(
+            [[float(item["probabilities"][key]) for key in probability_keys] for item in member_results]
         )
+        if (member_probabilities.shape != (3, 3) or len(set(member_paths)) != 3
+                or not np.isfinite(member_probabilities).all()
+                or (member_probabilities < 0).any() or (member_probabilities > 1).any()
+                or not np.allclose(member_probabilities.sum(axis=1), 1, rtol=0, atol=1e-6)):
+            issues.append(f"{label} 的三个成员及其三类概率校验失败。")
+            continue
+        expected_probabilities = member_probabilities.mean(axis=0)
         actual_probabilities = np.asarray(
             [float(ensemble["probabilities"][key]) for key in probability_keys],
             dtype=float,
         )
-        if float(np.max(np.abs(expected_probabilities - actual_probabilities))) > 1e-12:
+        if not np.allclose(expected_probabilities, actual_probabilities, rtol=0, atol=1e-12):
             issues.append(f"{label} 集成概率不是本版三个成员的等权均值。")
 
     if not issues:
@@ -202,13 +240,14 @@ def main() -> int:
     configure_console_encoding()
     args = parse_args()
     today = date.fromisoformat(args.today)
-    holidays = load_holidays(args.holiday_file)
-    if not is_trading_day(today, holidays):
+    if not is_interbank_trading_day(today):
         print(f"{today.isoformat()} 不是交易日，跳过日报。")
         return 0
 
-    data_end = today if args.same_day else previous_trading_day(today, holidays)
+    data_end = previous_interbank_trading_day(today)
     production_manifest, editions = load_production_models(args.production_models)
+    if production_manifest.get("feature_spec_version") != PREVIOUS_CLOSE_VERSION:
+        raise ValueError("所选模型清单未配置前一交易日收盘推理协议。")
     out_dir = Path(args.out_dir)
     artifacts = []
     canonical_hashes: list[str] = []
@@ -217,8 +256,8 @@ def main() -> int:
         report_dir = out_dir / str(edition["report_dir"])
         json_report = report_dir / "daily_dm_update_report.json"
         html_report = report_dir / "daily_dm_update_report.html"
-        pdf_path = ROOT / "output" / "daily_reports" / (
-            f"creditbond_ai_daily_{data_end.isoformat()}_{edition['key']}.pdf"
+        pdf_path = ROOT / args.pdf_dir / (
+            f"creditbond_ai_daily_{today.isoformat()}_{edition['key']}.pdf"
         )
         daily_cmd = [
             sys.executable,
@@ -233,6 +272,8 @@ def main() -> int:
             str(report_dir),
             "--end-date",
             data_end.isoformat(),
+            "--signal-date",
+            today.isoformat(),
             "--model-ready-max-missing-ratio",
             "0.2",
             "--fallback-release-lag-days",
@@ -264,6 +305,7 @@ def main() -> int:
         if Path(report_payload.get("features_path", "")) != canonical_path:
             raise RuntimeError(f"日报没有读取标准输入：{report_payload.get('features_path')}")
         canonical_hashes.append(file_sha256(canonical_path))
+        validate_previous_close_report(report_payload, today, canonical_hashes[-1])
         if index == 0:
             run(
                 [
@@ -306,6 +348,25 @@ def main() -> int:
     if len(set(canonical_hashes)) != 1:
         raise RuntimeError("两个并行版本使用的标准输入文件不一致。")
 
+    from creditbond_ai.previous_close_gate import validate_live_window
+    live_gate = validate_live_window(canonical_path,out_dir/"raw",out_dir/"processed/dm_availability_ledger.csv",
+                                     data_end.isoformat())
+    if (not live_gate["passed"] or not live_gate["observation_store_compared"]
+            or live_gate["features_sha256"] != canonical_hashes[0]):
+        raise RuntimeError("发件门禁与两版实际推理使用的输入文件不一致。")
+    (out_dir/"processed/previous_close_live_gate.json").write_text(
+        json.dumps(live_gate,ensure_ascii=False,indent=2),encoding="utf8")
+    delivery = {
+        "signal_date": today.isoformat(), "valuation_date": data_end.isoformat(),
+        "features_sha256": canonical_hashes[0],
+        "editions": [
+            {kind: file_sha256(item[kind]) for kind in ("json", "html", "pdf")}
+            for item in artifacts
+        ],
+    }
+    (out_dir / "processed/previous_close_delivery.json").write_text(
+        json.dumps(delivery, indent=2), encoding="utf8"
+    )
     primary_key = str(production_manifest.get("email_primary"))
     primary = next((item for item in artifacts if item["key"] == primary_key), None)
     if primary is None:
@@ -336,7 +397,7 @@ def main() -> int:
             "--report",
             str(primary["html"]),
             "--subject",
-            f"信用债AI双模型日报 {data_end.isoformat()}",
+            f"信用债AI双模型日报 {today.isoformat()}（估值截至{data_end.isoformat()}）",
         ]
         for item in artifacts:
             email_cmd += ["--pdf", str(item["pdf"])]

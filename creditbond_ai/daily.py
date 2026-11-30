@@ -5,6 +5,7 @@ import re
 import html
 import shutil
 import hashlib
+import tempfile
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date
@@ -16,6 +17,8 @@ import pandas as pd
 
 from .data import prepare_wide_data, read_csv_auto
 from .canonical_features import FEATURE_SPEC_VERSION, build_canonical_feature_table
+from .previous_close import PREVIOUS_CLOSE_VERSION, AUXILIARY_CURVE_ID, CURVE_IDS, build_previous_close_table
+from .interbank_calendar import previous_interbank_trading_day, interbank_session_offset, is_interbank_trading_day
 from .dm_api import (
     DEFAULT_FALLBACK_RELEASE_LAG_DAYS,
     curve_data_to_edb_like_raw,
@@ -24,7 +27,7 @@ from .dm_api import (
     fetch_edb_indicator_data,
     parse_dm_china_datetime,
 )
-from .daily_reflection import update_daily_reflection_journal
+from .daily_reflection import update_daily_reflection_journal, protocol_ledger_path
 from .model_governance import update_model_governance
 from .model_editions import edition_identity
 from .observation_ledger import ledger_is_empty, record_observations
@@ -1332,7 +1335,7 @@ def _daily_reflection_blocks(report: dict) -> str:
               <div class="reflection-head">
                 <div>
                   <strong>{html.escape(str(row.get("tenor_label") or row.get("target_col") or "期限"))}</strong>
-                  <span>{html.escape(str(row.get("prediction_date", "")))} 信号，{html.escape(str(row.get("realized_date", "")))} 复盘</span>
+                  <span>{html.escape(str(row.get("signal_date", row.get("prediction_date", ""))))} 发报，{html.escape(str(row.get("realized_date", "")))} 复盘</span>
                 </div>
                 <span class="reflection-result">{html.escape(result or "待复盘")}</span>
               </div>
@@ -2083,6 +2086,8 @@ def _modern_daily_report_css() -> str:
 
 
 def _write_daily_html_dashboard(report: dict, path: str | Path) -> None:
+    from .daily_reflection import h5_review_lines, previous_close_window_text
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     summary = _signal_summary(report)
@@ -2099,6 +2104,13 @@ def _write_daily_html_dashboard(report: dict, path: str | Path) -> None:
     explicit_key = explicit_edition.get("key") if isinstance(explicit_edition, dict) else ""
     _, report_variant, report_variant_detail = edition_identity(model_paths, edition_key=explicit_key)
     as_of_date = prediction_date or str(report.get("data_end", ""))
+    previous_close = report.get("feature_spec_version") == PREVIOUS_CLOSE_VERSION
+    window_caption = previous_close_window_text(report) if previous_close else f"未来 {horizon or '未配置'} 个交易日"
+    h5_details = ""
+    if previous_close:
+        h5_details = "<h3>H5模型三类复盘</h3><ul>" + "".join(
+            f"<li>{html.escape(line)}</li>" for line in h5_review_lines(report)
+        ) + "</ul><h3>H1启发式短期复盘</h3>"
     tenor_ensembles = [
         tenor.get("ensemble_prediction") or {}
         for tenor in (report.get("market_snapshot") or {}).get("tenors", [])
@@ -2659,7 +2671,7 @@ def _write_daily_html_dashboard(report: dict, path: str | Path) -> None:
     </div>
     <div class="wrap hero">
       <div>
-        <div class="eyebrow">未来 {html.escape(horizon or "未配置")} 个交易日 · {html.escape(report_variant_detail)}</div>
+        <div class="eyebrow">{html.escape(window_caption)} · {html.escape(report_variant_detail)}</div>
         <h1>{html.escape(summary["title"])}</h1>
         <p>基于DM点时数据，对3年、5年、10年和20年信用债收益率方向进行独立预测与联合观察。</p>
       </div>
@@ -2675,7 +2687,7 @@ def _write_daily_html_dashboard(report: dict, path: str | Path) -> None:
     <div class="wrap nav-list">
       <a href="#overview">执行摘要</a>
       <a href="#tenors">期限信号</a>
-      <a href="#reflection">昨日复盘</a>
+      <a href="#reflection">信号复盘</a>
       <a href="#governance">模型治理</a>
       <a href="#models">模型明细</a>
       <a href="#method">阅读口径</a>
@@ -2700,7 +2712,7 @@ def _write_daily_html_dashboard(report: dict, path: str | Path) -> None:
         </div>
       </div>
       <div class="meta-grid">
-        <div class="metric"><span>预测日期</span><strong>{html.escape(prediction_date or report.get("data_end", ""))}</strong></div>
+        <div class="metric"><span>{'发报日' if previous_close else '预测日期'}</span><strong>{html.escape(report['signal_date'] if previous_close else (prediction_date or report.get("data_end", "")))}</strong></div>
         <div class="metric"><span>预测周期</span><strong>{html.escape(horizon or "未配置")} 个交易日</strong></div>
         <div class="metric"><span>数据范围</span><strong>{html.escape(report.get("data_start", ""))} 至 {html.escape(report.get("data_end", ""))}</strong></div>
         <div class="metric"><span>特征数量</span><strong>{html.escape(str(report.get("features_shape", ["", ""])[1]))}</strong></div>
@@ -2719,10 +2731,10 @@ def _write_daily_html_dashboard(report: dict, path: str | Path) -> None:
 
     <section class="section" id="reflection" aria-labelledby="reflection-title">
       <div class="section-heading">
-        <div><span class="section-kicker">持续学习</span><h2 id="reflection-title">昨日信号复盘</h2></div>
+        <div><span class="section-kicker">持续学习</span><h2 id="reflection-title">{'五日模型复盘与一日短期观察' if previous_close else '昨日信号复盘'}</h2></div>
         <p>用新到数据检验上一期信号，记录兑现情况、方向误差与主要驱动。</p>
       </div>
-      {_daily_reflection_blocks(report)}
+      {h5_details}{_daily_reflection_blocks(report)}
     </section>
 
     <section class="section" id="governance" aria-labelledby="governance-title">
@@ -2780,6 +2792,8 @@ def write_daily_html(report: dict, path: str | Path) -> None:
 
 
 def write_daily_markdown(report: dict, path: str | Path) -> None:
+    from .daily_reflection import h5_review_lines, previous_close_window_text
+
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     predictions = report.get("predictions", [])
@@ -2830,8 +2844,17 @@ def write_daily_markdown(report: dict, path: str | Path) -> None:
     else:
         governance_lines.append("- 触发器：暂无触发式重训信号。")
     curve_freshness = report.get("curve_freshness") or {}
+    previous_close = report.get("feature_spec_version") == PREVIOUS_CLOSE_VERSION
+    heading = "每日 DM 更新报告"
+    review_heading = "昨日信号复盘"
+    if previous_close:
+        heading += f"｜{report['signal_date']}"
+        review_heading = "H5模型三类复盘"
+        reflection_lines = [*(f"- {line}" for line in h5_review_lines(report)), "", "### H1启发式短期复盘", "", *reflection_lines]
 
-    content = f"""# 每日 DM 更新报告
+    content = f"""# {heading}
+
+{previous_close_window_text(report) if previous_close else ''}
 
 ## 基本信息
 
@@ -2847,7 +2870,7 @@ def write_daily_markdown(report: dict, path: str | Path) -> None:
 
 {chr(10).join(pred_lines)}
 
-## 昨日信号复盘
+## {review_heading}
 
 {chr(10).join(reflection_lines)}
 
@@ -2893,14 +2916,29 @@ def run_daily_dm_update(
     model_governance: bool = True,
     governance_horizons: tuple[int, ...] = (1, 5, 20),
     release_ledger_path: str | Path | None = "configs/dm_checkpoint_release_ledger.csv",
+    signal_date: str | None = None,
 ) -> dict:
+    config = load_dm_indicator_config(config_path)
+    previous_close = (signal_date is not None or Path(config_path).name=="dm_master_indicators.csv" or
+                      set(CURVE_IDS[:-1]).issubset(set(config.indicator_id)))
+    if previous_close:
+        if signal_date is None:
+            signal_date = (interbank_session_offset(date.fromisoformat(end_date),1).isoformat() if end_date
+                           else pd.Timestamp.now(tz="Asia/Shanghai").date().isoformat())
+        if not is_interbank_trading_day(date.fromisoformat(signal_date)):
+            raise ValueError(f"{signal_date} 为银行间休市日。")
+        previous = previous_interbank_trading_day(date.fromisoformat(signal_date)).isoformat()
+        if end_date is not None and end_date != previous:
+            raise ValueError(f"{signal_date} 的日报必须使用 {previous} 日终。")
+        end_date = previous
+        if not derive_features or not set(CURVE_IDS).issubset(set(config.indicator_id)):
+            raise ValueError("完整日终输入需启用衍生特征及全部13条曲线。")
     end_date = end_date or date.today().isoformat()
     paths = build_daily_paths(out_dir, raw_dir=raw_dir, processed_dir=processed_dir, report_dir=report_dir)
     paths.raw_dir.mkdir(parents=True, exist_ok=True)
     paths.processed_dir.mkdir(parents=True, exist_ok=True)
     paths.report_dir.mkdir(parents=True, exist_ok=True)
 
-    config = load_dm_indicator_config(config_path)
     fetch_rows: list[dict] = []
     if not skip_fetch:
         fetch_rows = fetch_dm_raw_incremental(
@@ -2929,20 +2967,26 @@ def run_daily_dm_update(
         availability_ledger_path=paths.availability_ledger_path,
         observation_ledger_path=paths.observation_ledger_path,
     )
-    business_features = prepare_wide_data(
-        input_path=paths.model_ready_path,
-        output_path=paths.business_features_path,
-        freq=freq,
-        fill="ffill",
-        derive_features=derive_features,
-    )
-    features, canonical_report = build_canonical_feature_table(
-        business_features,
-        raw_dir=paths.raw_dir,
-        output_path=paths.features_path,
-        audit_path=paths.canonical_audit_path,
-        fallback_release_lag_days=fallback_release_lag_days,
-    )
+    if previous_close:
+        availability = pd.read_csv(paths.availability_ledger_path, float_precision="round_trip",low_memory=False)
+        features, canonical_report = build_previous_close_table(
+            paths.raw_dir,config,availability,start_date or "2020-01-01",end_date,
+            observed_by=pd.Timestamp.now(tz="Asia/Shanghai"))
+        # Write the complete validated table before exposing its name to inference.
+        with tempfile.NamedTemporaryFile(dir=paths.processed_dir,suffix=".csv",delete=False) as temp:
+            temp_path=Path(temp.name)
+        try:
+            features.to_csv(temp_path,index=False,encoding="utf-8-sig")
+            temp_path.replace(paths.features_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+        paths.canonical_audit_path.write_text(json.dumps(canonical_report,ensure_ascii=False,indent=2),encoding="utf8")
+    else:
+        business_features = prepare_wide_data(input_path=paths.model_ready_path,output_path=paths.business_features_path,
+                                              freq=freq,fill="ffill",derive_features=derive_features)
+        features, canonical_report = build_canonical_feature_table(
+            business_features,raw_dir=paths.raw_dir,output_path=paths.features_path,audit_path=paths.canonical_audit_path,
+            fallback_release_lag_days=fallback_release_lag_days)
     curve_available_alias = paths.processed_dir / "dm_features_curve_available_latest.csv"
     shutil.copyfile(paths.features_path, curve_available_alias)
 
@@ -2956,7 +3000,11 @@ def run_daily_dm_update(
                 data_path=paths.features_path,
                 out_path=prediction_path,
                 device_name=device_name,
+                inference_feature_spec_version=PREVIOUS_CLOSE_VERSION if previous_close else None,
             )
+            if previous_close and (result.get("feature_spec_version") != PREVIOUS_CLOSE_VERSION or
+                                   result.get("prediction_date") != end_date):
+                raise ValueError(f"{model_dir} 的推理输入协议或实际末日不匹配 {end_date}。")
             prediction_rows.append(
                 {
                     "ok": True,
@@ -2967,7 +3015,7 @@ def run_daily_dm_update(
                 }
             )
         except Exception as exc:
-            if strict_predictions:
+            if strict_predictions or previous_close:
                 raise
             prediction_rows.append({"ok": False, "model_dir": str(model_dir), "error": str(exc), "history_stats": _model_history_stats(model_dir)})
 
@@ -2976,10 +3024,12 @@ def run_daily_dm_update(
         [str(item.get("model_dir", "")) for item in prediction_rows]
     )
     market_snapshot = build_market_snapshot(features, valid_prediction_results)
-    curve_freshness = audit_curve_freshness(paths.dictionary_path, features)
+    curve_freshness = (dict(status="ok",plain=f"已逐项核对{end_date}的13条真实日终曲线。",
+                            feature_end=end_date,latest_curve_available=end_date,stale_days=0)
+                       if previous_close else audit_curve_freshness(paths.dictionary_path, features))
 
     report = {
-        "run_date": date.today().isoformat(),
+        "run_date": signal_date if previous_close else date.today().isoformat(),
         "config_path": str(config_path),
         "end_date": end_date,
         "raw_dir": str(paths.raw_dir),
@@ -2989,18 +3039,18 @@ def run_daily_dm_update(
         "dictionary_path": str(paths.dictionary_path),
         "model_ready_path": str(paths.model_ready_path),
         "features_path": str(paths.features_path),
-        "business_features_path": str(paths.business_features_path),
+        "business_features_path": "" if previous_close else str(paths.business_features_path),
         "canonical_audit_path": str(paths.canonical_audit_path),
         "availability_ledger_path": str(paths.availability_ledger_path),
         "observation_ledger_path": str(paths.observation_ledger_path),
-        "feature_spec_version": FEATURE_SPEC_VERSION,
+        "feature_spec_version": PREVIOUS_CLOSE_VERSION if previous_close else FEATURE_SPEC_VERSION,
         "features_sha256": _file_sha256(paths.features_path),
         "latest60_dates_sha256": hashlib.sha256(
             "\n".join(pd.to_datetime(features["date"].iloc[-60:]).dt.strftime("%Y-%m-%d")).encode("utf-8")
         ).hexdigest(),
-        "signal_ledger_path": str(paths.signal_ledger_path),
-        "signal_evaluation_ledger_path": str(paths.signal_evaluation_ledger_path),
-        "model_governance_report_path": str(paths.model_governance_report_path),
+        "signal_ledger_path": str(protocol_ledger_path(paths.signal_ledger_path,PREVIOUS_CLOSE_VERSION)) if previous_close else str(paths.signal_ledger_path),
+        "signal_evaluation_ledger_path": str(protocol_ledger_path(paths.signal_evaluation_ledger_path,PREVIOUS_CLOSE_VERSION)) if previous_close else str(paths.signal_evaluation_ledger_path),
+        "model_governance_report_path": str(protocol_ledger_path(paths.model_governance_report_path,PREVIOUS_CLOSE_VERSION)) if previous_close else str(paths.model_governance_report_path),
         "json_report_path": str(paths.json_report_path),
         "markdown_report_path": str(paths.markdown_report_path),
         "html_report_path": str(paths.html_report_path),
@@ -3019,6 +3069,9 @@ def run_daily_dm_update(
         "market_snapshot": market_snapshot,
         "curve_freshness": curve_freshness,
     }
+    if previous_close:
+        report.update(signal_date=signal_date,valuation_date=end_date,
+                      evaluation_end_date=interbank_session_offset(date.fromisoformat(end_date),5).isoformat())
     report["daily_reflection"] = (
         update_daily_reflection_journal(
             report=report,

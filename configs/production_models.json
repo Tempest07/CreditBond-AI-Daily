@@ -3,6 +3,8 @@
   "mode": "parallel",
   "activated_on": "2026-09-04",
   "email_primary": "single_model_multi_seed",
+  "feature_spec_version": "dm-previous-close-v2",
+  "checkpoint_feature_count": 108,
   "description": "多模型版与单模型多种子版并行测试；分别预测、分别成报，不混合概率。",
   "editions": [
     {
