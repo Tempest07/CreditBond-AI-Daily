@@ -2789,6 +2789,11 @@ def write_daily_html(report: dict, path: str | Path) -> None:
         summary=_signal_summary(report),
         divergence_text=_divergence_text(report),
     )
+    if report.get("forecast_groups"):
+        from .forecast_comparison_view import add_comparison_html
+
+        path = Path(path)
+        path.write_text(add_comparison_html(path.read_text(encoding="utf8"), report), encoding="utf8")
 
 
 def write_daily_markdown(report: dict, path: str | Path) -> None:
@@ -2887,6 +2892,16 @@ def write_daily_markdown(report: dict, path: str | Path) -> None:
 - HTML 报告：`{report.get('html_report_path', '')}`
 - JSON 报告：`{report.get('json_report_path', '')}`
 """
+    if report.get("forecast_groups"):
+        rows = ["## 基线模型与近期拟合模型", "",
+                "| 模型 | 期限 | 收益率方向 | 明显上行 | 明显下行 | 震荡 |",
+                "|---|---|---|---:|---:|---:|"]
+        for group in report["forecast_groups"].values():
+            for label, term in group["tenors"].items():
+                probs = term["probabilities"]
+                rows.append(f"| {group['display_name']} | {label} | {term['direction']} | "
+                            f"{probs['看空']:.2%} | {probs['看多']:.2%} | {probs['震荡']:.2%} |")
+        content += "\n\n" + "\n".join(rows) + "\n"
     path.write_text(content, encoding="utf-8")
 
 

@@ -95,6 +95,13 @@ jobs:
           "build=$(($mode -ne 'already-delivered').ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
           Write-Host "Report mode on $env:REPORT_DAY is $mode"
 
+      - name: Restore recent-fit models
+        if: steps.mode.outputs.build == 'true'
+        shell: pwsh
+        env:
+          CREDITBOND_PERIOD_FIT_KEY_V1: ${{ secrets.CREDITBOND_PERIOD_FIT_KEY_V1 }}
+        run: ./scripts/restore_period_fit.ps1
+
       - name: Set up Python
         if: steps.mode.outputs.build == 'true'
         uses: actions/setup-python@v5
@@ -183,9 +190,27 @@ jobs:
             data/dm_daily_master_curve_2020/processed/canonical_input_gate.json
             data/dm_daily_master_curve_2020/processed/previous_close_live_gate.json
             data/dm_daily_master_curve_2020/processed/previous_close_delivery.json
+            data/dm_daily_master_curve_2020/processed/paired_delivery_prepared.json
+            data/dm_daily_master_curve_2020/processed/paired_provider_*.json
+            data/dm_daily_master_curve_2020/reports_multi_model/dm-previous-close-v2/paired_h5/**
             data/dm_daily_master_curve_2020/processed/dm_features_canonical_audit.json
             output/daily_reports/*.pdf
             output/site/**
+
+      - name: Preserve attempted delivery evidence after a failure
+        if: failure() && steps.mode.outputs.kind == 'delivery' && hashFiles('data/dm_daily_master_curve_2020/processed/paired_delivery_prepared.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: creditbond-delivery-recovery-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            data/dm_daily_master_curve_2020/processed/paired_delivery_prepared.json
+            data/dm_daily_master_curve_2020/processed/paired_provider_*.json
+            data/dm_daily_master_curve_2020/processed/previous_close_delivery.json
+            data/dm_daily_master_curve_2020/processed/previous_close_live_gate.json
+            data/dm_daily_master_curve_2020/reports_multi_model/dm-previous-close-v2/paired_h5/**
+            data/dm_daily_master_curve_2020/reports_*/daily_dm_update_report.json
+            data/dm_daily_master_curve_2020/reports_*/daily_dm_update_report.html
+            output/daily_reports/*.pdf
 
       - name: Deploy Cloudflare Pages
         if: steps.report.outcome == 'success' && env.VERIFY_ONLY != 'true'

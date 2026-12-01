@@ -250,6 +250,7 @@ def main() -> int:
         raise ValueError("所选模型清单未配置前一交易日收盘推理协议。")
     out_dir = Path(args.out_dir)
     artifacts = []
+    reports = []
     canonical_hashes: list[str] = []
     for index, edition in enumerate(editions):
         model_dirs = [str(item) for item in edition["models"]]
@@ -323,18 +324,7 @@ def main() -> int:
                     str(out_dir / "processed" / "canonical_input_gate.json"),
                 ]
             )
-        run(
-            [
-                sys.executable,
-                "scripts/build_daily_report_pdf.py",
-                "--json-report",
-                str(json_report),
-                "--html-report",
-                str(html_report),
-                "--out",
-                str(pdf_path),
-            ]
-        )
+        reports.append(report_payload)
         artifacts.append(
             {
                 "key": edition["key"],
@@ -356,6 +346,20 @@ def main() -> int:
         raise RuntimeError("发件门禁与两版实际推理使用的输入文件不一致。")
     (out_dir/"processed/previous_close_live_gate.json").write_text(
         json.dumps(live_gate,ensure_ascii=False,indent=2),encoding="utf8")
+    from creditbond_ai.daily import write_daily_html, write_daily_markdown
+    from creditbond_ai.daily_groups import attach_forecast_groups
+    from creditbond_ai.paired_delivery import matured_summary
+
+    attach_forecast_groups(reports, canonical_path, root=ROOT)
+    history = matured_summary(out_dir, today.isoformat(), canonical_path, live_gate=live_gate)
+    for item, report in zip(artifacts, reports, strict=True):
+        report["forecast_comparison_history"] = history["editions"][item["key"]]
+        item["json"].write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf8")
+        write_daily_html(report, item["html"])
+        write_daily_markdown(report, report["markdown_report_path"])
+        run([sys.executable, "scripts/build_daily_report_pdf.py",
+             "--json-report", str(item["json"]), "--html-report", str(item["html"]), "--out", str(item["pdf"])])
+
     delivery = {
         "signal_date": today.isoformat(), "valuation_date": data_end.isoformat(),
         "features_sha256": canonical_hashes[0],
@@ -371,8 +375,7 @@ def main() -> int:
     primary = next((item for item in artifacts if item["key"] == primary_key), None)
     if primary is None:
         raise ValueError(f"找不到邮件主版本：{primary_key}")
-    run(
-        [
+    site_cmd = [
             sys.executable,
             "scripts/publish_daily_site.py",
             "--json-report",
@@ -384,7 +387,9 @@ def main() -> int:
             "--out-dir",
             args.site_dir,
         ]
-    )
+    for item in artifacts:
+        site_cmd += ["--edition-files", str(item["json"]), str(item["html"]), str(item["pdf"])]
+    run(site_cmd)
 
     if not args.skip_email:
         email_cmd = [
@@ -397,10 +402,10 @@ def main() -> int:
             "--report",
             str(primary["html"]),
             "--subject",
-            f"信用债AI双模型日报 {today.isoformat()}（估值截至{data_end.isoformat()}）",
+            f"信用债AI日报｜基线模型与近期拟合模型 {today.isoformat()}（估值截至{data_end.isoformat()}）",
         ]
         for item in artifacts:
-            email_cmd += ["--pdf", str(item["pdf"])]
+            email_cmd += ["--pdf", str(item["pdf"]), "--edition-json", str(item["json"])]
         if args.dry_run_email:
             email_cmd.append("--dry-run")
         run(email_cmd)

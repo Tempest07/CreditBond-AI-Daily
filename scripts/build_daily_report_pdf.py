@@ -13,6 +13,10 @@ from pathlib import Path
 
 from daily_report_utils import ROOT, report_date, resolve_path
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from creditbond_ai.forecast_comparison_view import check_edition_html
+
 
 DEFAULT_JSON = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.json"
 DEFAULT_HTML = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.html"
@@ -189,6 +193,10 @@ def main() -> int:
     json_report = resolve_path(args.json_report)
     if not html_report.exists():
         raise FileNotFoundError(f"找不到 HTML 日报：{html_report}")
+    if json_report.exists():
+        report = json.loads(json_report.read_text(encoding="utf-8"))
+        if "forecast_groups" in report:
+            check_edition_html(html_report.read_text(encoding="utf-8"), report)
     date_text = read_report_date(json_report)
     out = resolve_path(args.out) if args.out else ROOT / "output" / "daily_reports" / f"creditbond_ai_daily_{date_text}.pdf"
     path = render_pdf_with_browser(html_report, out)

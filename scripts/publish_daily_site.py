@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import html
 import json
 import shutil
+import sys
 from pathlib import Path
 
 from daily_report_utils import (
+    ROOT,
     fmt_bp,
     fmt_prob,
     fmt_yield,
@@ -18,6 +21,11 @@ from daily_report_utils import (
     tenor_rows,
 )
 
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+from creditbond_ai.forecast_comparison_view import STYLE, check_edition_html, checked_editions, comparison_section, edition_key
+from creditbond_ai.model_editions import EDITION_IDENTITIES
+
 
 DEFAULT_JSON = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.json"
 DEFAULT_HTML = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.html"
@@ -28,6 +36,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--json-report", default=DEFAULT_JSON)
     parser.add_argument("--html-report", default=DEFAULT_HTML)
     parser.add_argument("--pdf", default="")
+    parser.add_argument("--edition-files", metavar=("JSON", "HTML", "PDF"), nargs=3, action="append", default=[],
+                        help="Accepted files for an edition; supply once for each of the two editions.")
     parser.add_argument("--out-dir", default="output/site")
     return parser.parse_args()
 
@@ -146,6 +156,64 @@ def build_index(report: dict, has_pdf: bool) -> str:
 """
 
 
+def publish_editions(args, primary, primary_files, out_dir, date_text):
+    editions = {}
+    objects = []
+    for bundle in args.edition_files:
+        paths = dict(zip(("json", "html", "pdf"), map(resolve_path, bundle)))
+        obj = load_report(paths["json"])
+        key = edition_key(obj)
+        check_edition_html(paths["html"].read_text(encoding="utf8"), obj)
+        hashes = {kind: hashlib.sha256(path.read_bytes()).hexdigest() for kind, path in paths.items()}
+        editions[key] = (paths, hashes)
+        objects.append(obj)
+    reports = checked_editions(objects, primary)
+    main_key = edition_key(primary)
+    if not all(primary_files[kind] and
+               hashlib.sha256(primary_files[kind].read_bytes()).hexdigest() == editions[main_key][1][kind]
+               for kind in ("json", "html", "pdf")):
+        raise ValueError("站点默认入口与主架构的原件不一致。")
+    receipt = primary_files["json"].parent.parent / "processed" / "previous_close_delivery.json"
+    if receipt.exists():
+        accepted = load_report(receipt)
+        if (accepted.get("signal_date") != date_text or accepted.get("features_sha256") != primary["features_sha256"]
+                or any(not any(all(entry.get(k) == v for k, v in hashes.items()) for entry in accepted["editions"])
+                       for _, hashes in editions.values())):
+            raise ValueError("站点原件的日期或哈希与双版验收回执不符。")
+
+    archive = {"signal_date": date_text, "valuation_date": primary["valuation_date"],
+               "evaluation_end_date": primary["evaluation_end_date"], "features_sha256": primary["features_sha256"],
+               "primary": main_key, "editions": {}}
+    links = []
+    for obj in reports:
+        key = edition_key(obj)
+        name = EDITION_IDENTITIES[key][0]
+        paths, hashes = editions[key]
+        targets = {kind: f"{key}/report.{kind}" for kind in paths}
+        archive["editions"][key] = {"display_name": name, "files": targets, "sha256": hashes}
+        actions = " · ".join(f'<a href="latest/{targets[kind]}">{label}</a>'
+                             for kind, label in (("html", "完整日报"), ("pdf", "PDF"), ("json", "预测 JSON")))
+        links.append(f"<p><strong>{name}</strong>　{actions}</p>")
+    for directory in (out_dir / "latest", out_dir / "history" / date_text):
+        directory.mkdir(parents=True, exist_ok=True)
+        for key, (paths, _) in editions.items():
+            for kind, path in paths.items():
+                copy_if_exists(path, directory / archive["editions"][key]["files"][kind])
+        for kind, path in primary_files.items():
+            copy_if_exists(path, directory / f"report.{kind}")
+        (directory / "editions.json").write_text(json.dumps(archive, ensure_ascii=False, indent=2), encoding="utf8")
+    manifest = {"date": date_text, "latest_html": "latest/report.html", "latest_pdf": "latest/report.pdf",
+                "latest_json": "latest/report.json", "editions_manifest": "latest/editions.json",
+                "archive_manifest": f"history/{date_text}/editions.json"}
+    (out_dir / "site_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf8")
+    page = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>信用债 AI 日报 · {html.escape(date_text)}</title>{STYLE}
+<style>body{{margin:auto;max-width:1000px;padding:15px;color:#182f40;font-family:"Microsoft YaHei",sans-serif}}a{{color:#155b83}}h1{{font-size:1.6rem}}nav{{padding-left:10px}}</style>
+</head><body><h1>{html.escape(date_text)} 信用债 AI 日报</h1><nav>{''.join(links)}</nav>
+<main>{comparison_section(reports)}</main></body></html>"""
+    (out_dir / "index.html").write_text(page, encoding="utf8")
+
+
 def main() -> int:
     args = parse_args()
     report = load_report(args.json_report)
@@ -154,6 +222,10 @@ def main() -> int:
     html_report = resolve_path(args.html_report)
     json_report = resolve_path(args.json_report)
     pdf = resolve_path(args.pdf) if args.pdf else None
+    if args.edition_files or "forecast_groups" in report:
+        publish_editions(args, report, {"json": json_report, "html": html_report, "pdf": pdf}, out_dir, date_text)
+        print(out_dir)
+        return 0
 
     latest_dir = out_dir / "latest"
     history_dir = out_dir / "history" / date_text
