@@ -610,26 +610,19 @@ def _model_history_stats(model_dir: str | Path) -> dict:
     return stats
 
 
-def _series_points(df: pd.DataFrame, col: str, n: int = 20) -> list[dict]:
-    if col not in df.columns:
-        return []
-    sub = df[["date", col]].dropna().tail(n).copy()
+def _series_points(df: pd.DataFrame, col: str) -> list[dict]:
+    sub = df[["date", col]].dropna()
     return [
         {"date": pd.to_datetime(row["date"]).strftime("%Y-%m-%d"), "value": float(row[col])}
         for _, row in sub.iterrows()
     ]
 
 
-def _bp_change(points: list[dict], periods: int) -> float | None:
-    if len(points) <= periods:
+def _session_change_bp(yields: pd.Series, periods: int) -> float | None:
+    if len(yields) <= periods:
         return None
-    return (float(points[-1]["value"]) - float(points[-1 - periods]["value"])) * 100.0
-
-
-def _raw_change(points: list[dict], periods: int) -> float | None:
-    if len(points) <= periods:
-        return None
-    return float(points[-1]["value"]) - float(points[-1 - periods]["value"])
+    change = yields.iloc[-1] - yields.iloc[-1 - periods]
+    return float(change) * 100.0 if pd.notna(change) else None
 
 
 def _latest_value(points: list[dict]) -> float | None:
@@ -678,20 +671,19 @@ def build_market_snapshot(features: pd.DataFrame, predictions: list[dict]) -> di
             "note": "预测对象：AAA+中短期票据20年",
         },
     ]
+    history = features.tail(21)
+    chart = history.tail(20)
     tenors = []
     for spec in tenor_specs:
         credit_col = _find_column(columns, spec["credit_candidates"])
         treasury_col = _find_column(columns, spec["treasury_candidates"])
-        points = _series_points(features, credit_col) if credit_col else []
-        treasury_points = _series_points(features, treasury_col) if treasury_col else []
+        credit = history[credit_col] if credit_col else pd.Series(dtype=float)
+        points = _series_points(chart, credit_col) if credit_col else []
+        spread = pd.Series(dtype=float)
         spread_points = []
-        if points and treasury_points:
-            spread_df = features[["date", credit_col, treasury_col]].dropna().tail(20).copy()
-            spread_df["_spread"] = spread_df[credit_col] - spread_df[treasury_col]
-            spread_points = [
-                {"date": pd.to_datetime(row["date"]).strftime("%Y-%m-%d"), "value": float(row["_spread"] * 100.0)}
-                for _, row in spread_df.iterrows()
-            ]
+        if credit_col and treasury_col:
+            spread = credit - history[treasury_col]
+            spread_points = _series_points(chart.assign(_spread=spread * 100.0), "_spread")
         model_prediction = prediction_by_target.get(credit_col or "")
         ensemble_prediction = ensemble_by_target.get(credit_col or "")
         tenors.append(
@@ -703,12 +695,12 @@ def build_market_snapshot(features: pd.DataFrame, predictions: list[dict]) -> di
                 "available": bool(points),
                 "latest_date": points[-1]["date"] if points else "",
                 "latest_yield": _latest_value(points),
-                "change_1d_bp": _bp_change(points, 1),
-                "change_5d_bp": _bp_change(points, 5),
-                "change_20d_bp": _bp_change(points, 19),
+                "change_1d_bp": _session_change_bp(credit, 1),
+                "change_5d_bp": _session_change_bp(credit, 5),
+                "change_20d_bp": _session_change_bp(credit, 20),
                 "yield_points": points,
                 "spread_latest_bp": _latest_value(spread_points),
-                "spread_change_20d_bp": _raw_change(spread_points, 19),
+                "spread_change_20d_bp": _session_change_bp(spread, 20),
                 "spread_points": spread_points,
                 "model_prediction": model_prediction,
                 "ensemble_prediction": ensemble_prediction,
