@@ -5,6 +5,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from .forecast_comparison_view import tenor_comparison_tables
 from .model_editions import edition_identity
 from .daily_reflection import PREVIOUS_CLOSE_SPEC, h5_review_lines, previous_close_window_text
 
@@ -98,6 +99,7 @@ def _strict_signal(report: dict) -> str:
 
 def _signal_tape(report: dict) -> str:
     tenors = (report.get("market_snapshot") or {}).get("tenors") or []
+    model_name = "基线模型" if report.get("forecast_groups") else ""
     cells: list[str] = []
     for tenor in tenors:
         ensemble = tenor.get("ensemble_prediction") or {}
@@ -115,8 +117,8 @@ def _signal_tape(report: dict) -> str:
               <div class="signal-number">{_yield(tenor.get('latest_yield'))}</div>
               <div class="signal-caption">最新收益率 · 数据日 {_e(tenor.get('latest_date') or '-')}</div>
               <dl class="signal-facts">
-                <div><dt>严格信号</dt><dd>{_e(strict)}</dd></div>
-                <div><dt>最高概率</dt><dd>{_e(leading_label)} {_pct(leading_probability)}</dd></div>
+                <div><dt>{model_name}严格信号</dt><dd>{_e(strict)}</dd></div>
+                <div><dt>{model_name}最高概率</dt><dd>{_e(leading_label)} {_pct(leading_probability)}</dd></div>
                 <div><dt>1日变化</dt><dd class="{_change_tone(tenor.get('change_1d_bp'))}">{_bp(tenor.get('change_1d_bp'))}</dd></div>
               </dl>
             </article>
@@ -202,6 +204,7 @@ def _probability_strip(probabilities: dict[str, float]) -> str:
 
 def _term_exhibits(report: dict) -> str:
     tenors = (report.get("market_snapshot") or {}).get("tenors") or []
+    tables = tenor_comparison_tables(report) if report.get("forecast_groups") else {}
     exhibits: list[str] = []
     for index, tenor in enumerate(tenors, 1):
         ensemble = tenor.get("ensemble_prediction") or {}
@@ -210,12 +213,13 @@ def _term_exhibits(report: dict) -> str:
         if not ensemble.get("is_active") and strict in {"看多", "看空"}:
             strict = "震荡"
         probabilities = _probabilities(ensemble.get("probabilities"))
+        probability_html = tables[tenor["label"]] if tables else f'<div class="prob-grid">{_probability_strip(probabilities)}</div>'
         exhibits.append(
             f"""
             <article class="exhibit">
               <div class="exhibit-heading">
                 <div><span>展图 {index}</span><h3>{_e(tenor.get('label'))}信用债收益率：近20个交易日</h3></div>
-                <div class="exhibit-signal {_tone(display)}"><small>模型判断</small><strong>{_e(display)}</strong></div>
+                <div class="exhibit-signal {_tone(display)}"><small>{'基线模型判断' if tables else '模型判断'}</small><strong>{_e(display)}</strong></div>
               </div>
               <p class="chart-subtitle">{_e(tenor.get('note') or tenor.get('credit_col'))}，单位：%</p>
               <div class="chart-shell">{_line_chart(tenor, f'exhibit-{index}')}</div>
@@ -224,11 +228,11 @@ def _term_exhibits(report: dict) -> str:
                 <div><span>1日</span><strong class="{_change_tone(tenor.get('change_1d_bp'))}">{_bp(tenor.get('change_1d_bp'))}</strong></div>
                 <div><span>5日</span><strong class="{_change_tone(tenor.get('change_5d_bp'))}">{_bp(tenor.get('change_5d_bp'))}</strong></div>
                 <div><span>20日</span><strong class="{_change_tone(tenor.get('change_20d_bp'))}">{_bp(tenor.get('change_20d_bp'))}</strong></div>
-                <div><span>信用利差</span><strong>{_bp(tenor.get('spread_latest_bp'))}</strong></div>
+                <div><span>{'AAA+信用利差20年' if tenor.get('label') == '20年' else '信用利差'}</span><strong>{_bp(tenor.get('spread_latest_bp'))}</strong></div>
                 <div><span>利差20日</span><strong class="{_change_tone(tenor.get('spread_change_20d_bp'))}">{_bp(tenor.get('spread_change_20d_bp'))}</strong></div>
               </div>
-              <div class="prob-grid">{_probability_strip(probabilities)}</div>
-              <div class="exhibit-note"><strong>严格口径：</strong>{_e(strict)}；概率门槛 {_pct(ensemble.get('prob_threshold'))}，方向相对震荡优势门槛 {_pct(ensemble.get('margin_threshold'))}。</div>
+              {probability_html}
+              <div class="exhibit-note"><strong>{'基线模型严格口径' if tables else '严格口径'}：</strong>{_e(strict)}；概率门槛 {_pct(ensemble.get('prob_threshold'))}，方向相对震荡优势门槛 {_pct(ensemble.get('margin_threshold'))}。</div>
               <p class="source">资料来源：DM 经济数据库，信用债 AI 研究框架；数据截至 {_e(tenor.get('latest_date') or report.get('data_end'))}。</p>
             </article>
             """
@@ -387,6 +391,7 @@ def write_institutional_daily_html(
     horizon = str(first_result.get("horizon_days") or "-")
     previous_close = report.get("feature_spec_version") == PREVIOUS_CLOSE_SPEC
     issue_title_date = report["signal_date"] if previous_close else prediction_date
+    model_name = "基线模型" if report.get("forecast_groups") else ""
     window_caption = (previous_close_window_text(report) if previous_close
                       else f"预测未来 {horizon} 个交易日 · 数据截至 {prediction_date}")
     strict_signal = _strict_signal(report)
@@ -501,9 +506,9 @@ def write_institutional_daily_html(
   </header>
   <main>
     <section class="report-section"><div class="section-title"><div><span>期限观察</span><h2>四个期限的市场走势与模型判断</h2></div><p>纵轴明确标注收益率水平；红色表示对债券价格偏多，绿色表示对债券价格偏空，方向同时以文字和数值呈现。</p></div><div class="exhibit-grid">{_term_exhibits(report)}</div></section>
-    <section class="report-section"><div class="section-title"><div><span>信号复盘</span><h2>{'五日模型复盘与一日短期观察' if previous_close else '昨日信号是否兑现，以及为什么'}</h2></div></div>{_reflection_table(report)}</section>
-    <section class="report-section"><div class="section-title"><div><span>模型治理</span><h2>表现、漂移与重训监控</h2></div><p>主模型不会因单日结果自动替换；候选模型先旁路观察，积累足够样本后再人工批准。</p></div>{_governance_section(report)}</section>
-    <section class="report-section"><div class="section-title"><div><span>模型附录</span><h2>本期各模型的名称、概率与历史检验</h2></div><p>{_e(model_family)}；每个期限由三个神经网络结果形成集成判断。</p></div><p class="divergence-note"><strong>模型一致性：</strong>{_e(divergence_text)}</p>{_model_table(report)}</section>
+    <section class="report-section"><div class="section-title"><div><span>{model_name}信号复盘</span><h2>{'五日模型复盘与一日短期观察' if previous_close else '昨日信号是否兑现，以及为什么'}</h2></div></div>{_reflection_table(report)}</section>
+    <section class="report-section"><div class="section-title"><div><span>模型治理</span><h2>{model_name}表现、漂移与重训监控</h2></div><p>主模型不会因单日结果自动替换；候选模型先旁路观察，积累足够样本后再人工批准。</p></div>{_governance_section(report)}</section>
+    <section class="report-section"><div class="section-title"><div><span>模型附录</span><h2>{model_name}成员的概率与历史检验</h2></div><p>{_e(model_family)}，每个期限由三个成员形成集成判断。表中历史准确率来自成员训练档案的三类检验。</p></div><p class="divergence-note"><strong>模型一致性：</strong>{_e(divergence_text)}</p>{_model_table(report)}</section>
     <section class="report-section"><div class="section-title"><div><span>方法与边界</span><h2>如何阅读这份报告</h2></div></div><div class="method-grid"><div><h3>方向口径</h3><p>“看多”表示模型倾向收益率下行、债券价格受益；“看空”表示模型担心收益率上行、债券价格承压；“震荡”表示当前方向优势不足。展示口径允许出现“震荡偏多/偏空”，严格口径仍按概率与相对优势门槛过滤。</p></div><div><h3>数据口径</h3><p>信用债曲线、国债曲线及宏观金融指标来自 DM 数据库。3年、5年、10年的预测对象为 AAA 中短期票据曲线；20年的预测对象为 AAA+ 中短期票据20年曲线。</p></div></div></section>
   </main>
   <footer><strong>重要说明：</strong>本报告由信用债 AI 研究框架自动生成，仅供研究与决策辅助，不构成投资建议或交易指令。模型结果存在误差、数据修订、市场制度变化及突发事件风险，实际决策仍需结合资金面、供给、信用事件、流动性和组合约束。</footer>

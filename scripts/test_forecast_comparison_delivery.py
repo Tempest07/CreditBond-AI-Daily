@@ -40,6 +40,24 @@ def report_for(key):
 
 
 class PairedPresentation(unittest.TestCase):
+    def test_each_chart_names_both_groups_and_its_actual_probabilities(self):
+        from creditbond_ai.institutional_daily_report import _term_exhibits
+        report = report_for("multi_model")
+        report["market_snapshot"] = {"tenors": [{"label": term} for term in TENORS]}
+        report["forecast_groups"]["recent_fit"]["tenors"]["20年"]["probabilities"] = {
+            "看空": .77, "看多": .13, "震荡": .10}
+        exhibits = _term_exhibits(report).split('<article class="exhibit">')[1:]
+        self.assertEqual(len(exhibits), 4)
+        for exhibit in exhibits:
+            self.assertEqual(exhibit.count('class="forecast-detail"'), 1)
+            self.assertIn('<th scope="row">基线模型</th><td>收益率下行</td><td>20.0%</td>', exhibit)
+            self.assertIn('<th scope="row">近期拟合模型</th><td>收益率上行</td>', exhibit)
+            self.assertIn("基线模型严格口径", exhibit)
+        self.assertNotIn("77.0%", exhibits[0])
+        self.assertIn("<td>77.0%</td><td>13.0%</td><td>10.0%</td>", exhibits[3])
+        del report["forecast_groups"]
+        self.assertNotIn("forecast-detail", _term_exhibits(report))
+
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

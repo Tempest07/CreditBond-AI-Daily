@@ -113,6 +113,19 @@ def comparison_section(reports: list[dict]) -> str:
             + "".join(tables) + "</section>" + END)
 
 
+def tenor_comparison_tables(report: dict) -> dict[str, str]:
+    """Show both sets of five-day probabilities beside each tenor chart."""
+    rows = {tenor: [] for tenor in TENORS}
+    for tenor, name, direction, _, probabilities in _rows(report):
+        cells = [f'<th scope="row">{escape(name)}</th>', f"<td>{escape(direction)}</td>"]
+        cells.extend(f"<td>{p:.1%}</td>" for p in probabilities)
+        rows[tenor].append("<tr>" + "".join(cells) + "</tr>")
+    headers = "".join(f'<th scope="col">{s}</th>' for s in ("模型", "收益率方向", "明显上行", "明显下行", "震荡"))
+    return {tenor: ('<table class="forecast-detail"><caption>未来五个交易日</caption>'
+                    f"<thead><tr>{headers}</tr></thead><tbody>{''.join(values)}</tbody></table>")
+            for tenor, values in rows.items()}
+
+
 STYLE = """<style id="forecast-comparison-style">
 .forecast-comparison {background:#fff;color:#182f40;padding:16px clamp(10px,4vw,48px);font:14px/1.55 "Microsoft YaHei","Segoe UI",sans-serif}
 .forecast-comparison h2,.forecast-comparison h3 {color:#122e46; margin:0.5em 0}
@@ -123,8 +136,13 @@ STYLE = """<style id="forecast-comparison-style">
 .forecast-comparison th:nth-child(-n+3),.forecast-comparison td:nth-child(-n+3) {text-align:left}
 .forecast-comparison tbody tr:nth-child(4n+3),.forecast-comparison tbody tr:nth-child(4n) {background:#f5f8fa}
 .forecast-scroll {overflow-x:auto}
+.forecast-detail {width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+.forecast-detail caption {text-align:left;color:#122e46;font-weight:700;padding:7px 0 3px}
+.forecast-detail th,.forecast-detail td {padding:4px 5px;text-align:right;white-space:nowrap}
+.forecast-detail th:first-child,.forecast-detail th:nth-child(2),.forecast-detail td:nth-child(2) {text-align:left}
 @media (max-width:600px) {.forecast-comparison {padding:10px 8px;font-size:12px}.forecast-comparison td,.forecast-comparison th {white-space:normal;padding:4px 2px}}
 @media print {.forecast-comparison {break-inside:avoid;padding:4mm 0;font-size:9pt}.forecast-comparison table {display:table}.forecast-scroll {overflow:visible}}
+@media print {.masthead .forecast-comparison ~ .signal-tape {display:none}}
 </style>"""
 
 
