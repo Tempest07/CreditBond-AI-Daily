@@ -27,6 +27,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      actions: read
 
     env:
       VERIFY_ONLY: ${{ inputs.verify_only && 'true' || 'false' }}
@@ -77,16 +78,47 @@ jobs:
           restore-keys: |
             dm-report-journals-v2-${{ runner.os }}-
 
+      - name: Set up Python
+        if: steps.session.outputs.open == '1'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: ${{ env.VERIFY_ONLY != 'true' && 'pip' || '' }}
+          cache-dependency-path: |
+            requirements-actions.txt
+            requirements-actions-torch.txt
+            references/dm_api/dm_quant_api_client-0.2.3-py3-none-any.whl
+
+      - name: Install report dependencies
+        if: steps.session.outputs.open == '1'
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check --upgrade pip
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install --disable-pip-version-check -r requirements-actions.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m pip install references/dm_api/dm_quant_api_client-0.2.3-py3-none-any.whl
+
+      - name: Recover accepted forecasts from production artifacts
+        id: accepted
+        if: steps.session.outputs.open == '1' && env.COLD_START != 'true' && (steps.journals.outputs.cache-hit != 'true' || env.VERIFY_ONLY == 'true')
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPORT_DAY: ${{ steps.session.outputs.day }}
+        shell: pwsh
+        run: python -m creditbond_ai.accepted_archives --out-dir data/dm_daily_master_curve_2020 --day $env:REPORT_DAY
+
       - name: Select delivery mode
         id: mode
         if: steps.session.outputs.open == '1'
         shell: pwsh
         env:
           REPORT_DAY: ${{ steps.session.outputs.day }}
+          ARCHIVED_DELIVERY: ${{ steps.accepted.outputs.delivered }}
           JOURNAL_HIT: ${{ steps.journals.outputs.cache-hit }}
         run: |
           # The old workflow already delivered 2026-11-30 (Actions run 46353961808).
-          $delivered = $env:JOURNAL_HIT -eq 'true' -or $env:REPORT_DAY -eq '2026-11-30'
+          $delivered = $env:JOURNAL_HIT -eq 'true' -or $env:ARCHIVED_DELIVERY -eq 'true' -or $env:REPORT_DAY -eq '2026-11-30'
           $mode = if ($env:VERIFY_ONLY -eq 'true') { 'verification' }
                   elseif (-not $delivered) { 'delivery' }
                   elseif ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') { 'site-refresh' }
@@ -102,30 +134,10 @@ jobs:
           CREDITBOND_PERIOD_FIT_KEY_V1: ${{ secrets.CREDITBOND_PERIOD_FIT_KEY_V1 }}
         run: ./scripts/restore_period_fit.ps1
 
-      - name: Set up Python
-        if: steps.session.outputs.open == '1'
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: ${{ env.VERIFY_ONLY != 'true' && 'pip' || '' }}
-          cache-dependency-path: |
-            requirements-actions.txt
-            requirements-actions-torch.txt
-            references/dm_api/dm_quant_api_client-0.2.3-py3-none-any.whl
-
-      - name: Install Python dependencies
-        if: steps.session.outputs.open == '1'
+      - name: Install PyTorch for report generation
+        if: steps.mode.outputs.build == 'true'
         shell: pwsh
-        run: |
-          python -m pip install --disable-pip-version-check --upgrade pip
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -m pip install --disable-pip-version-check -r requirements-actions.txt
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if ('${{ steps.mode.outputs.build }}' -eq 'true') {
-            python -m pip install --disable-pip-version-check -r requirements-actions-torch.txt
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          python -m pip install references/dm_api/dm_quant_api_client-0.2.3-py3-none-any.whl
+        run: python -m pip install --disable-pip-version-check -r requirements-actions-torch.txt
 
       - name: Run daily report
         if: steps.mode.outputs.build == 'true'

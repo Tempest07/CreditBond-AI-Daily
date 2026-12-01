@@ -142,13 +142,12 @@ def prepare_delivery(out_dir, artifacts):
     return snapshot
 
 
-def confirm_delivery(out_dir, snapshot, message_id, *, provider_receipt=None):
-    """Call only after a successful, genuine provider response. One provider ID identifies one immutable forecast."""
+def delivery_entry(snapshot, message_id, provider_receipt=None):
+    """Validate a prepared forecast and its provider evidence before journaling it."""
     if not isinstance(message_id,str) or not message_id.strip():
         raise ValueError("实发记录缺少邮件服务商确认的消息ID")
     if snapshot.get("prepared_sha256")!=_hash(_encode({k:v for k,v in snapshot.items() if k!="prepared_sha256"})):
         raise ValueError("实发快照与发送前固定的内容不一致")
-    path = _journal(out_dir)/"deliveries"/(_hash(message_id.encode())+".json")
     digest = _hash(_encode(snapshot))
     entry = dict(provider="resend",message_id=message_id,snapshot_sha256=digest,
                  confirmed_at_utc=datetime.now(timezone.utc).isoformat(),snapshot=snapshot)
@@ -166,10 +165,18 @@ def confirm_delivery(out_dir, snapshot, message_id, *, provider_receipt=None):
             raise ValueError("邮件服务商接收的附件与两个模型版本的PDF不一致")
         fields=["id","status","signal_date","accepted_at","payload_sha256","pdf_sha256"]
         entry["acceptance"]={k:provider_receipt[k] for k in fields if k in provider_receipt}
+    return entry
+
+
+def confirm_delivery(out_dir, snapshot, message_id, *, provider_receipt=None):
+    """Call only after a successful, genuine provider response. One provider ID identifies one immutable forecast."""
+    entry = delivery_entry(snapshot, message_id, provider_receipt)
+    digest = entry["snapshot_sha256"]
+    path = _journal(out_dir)/"deliveries"/(_hash(message_id.encode())+".json")
     receipt = _store(path,entry)
     if receipt["message_id"]!=message_id or receipt["snapshot_sha256"]!=digest or _hash(_encode(receipt["snapshot"]))!=digest:
         raise ValueError("同一服务商消息ID已绑定不同的实发内容")
-    if provider_receipt is not None and "acceptance" in receipt and receipt["acceptance"]["payload_sha256"]!=payload_hash:
+    if provider_receipt is not None and "acceptance" in receipt and receipt["acceptance"]["payload_sha256"]!=provider_receipt["payload_sha256"]:
         raise ValueError("同一服务商消息ID不能对应两个不同的邮件正文或附件")
     return receipt
 
