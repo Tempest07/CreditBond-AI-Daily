@@ -3,6 +3,7 @@ scripts/set_dm_credentials.local.ps1
 scripts/set_resend_credentials.local.ps1
 .env
 .env.*
+configs/verified_edb_receipts.private.json
 
 # Python caches
 __pycache__/

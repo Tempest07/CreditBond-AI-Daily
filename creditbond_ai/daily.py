@@ -2968,6 +2968,9 @@ def run_daily_dm_update(
             observation_ledger_path=paths.observation_ledger_path,
         )
 
+    if previous_close:
+        from .macro_receipts import import_verified_receipts
+        import_verified_receipts(paths.observation_ledger_path, end_date)
     wide_report = edb_raw_to_point_in_time_wide(
         input_path=paths.raw_dir,
         output_path=paths.wide_path,

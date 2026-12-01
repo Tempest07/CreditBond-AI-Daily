@@ -1,0 +1,11 @@
+[
+  {
+    "indicator_id": "M00100009100000",
+    "alias": "中国_制造业PMI",
+    "data_date": "2026-11-30",
+    "unit": "%",
+    "body_sha256": "730d56ba60fd5e693c9a3a0e27162a57baeb8d67c9634467ce08880bdb6bba47",
+    "receipt_sha256": "85104913c471587b7a8521a65713a9d20ecd197f6a0c299ecd42034c223ea774",
+    "payload_sha256": "e918390184696f3832523bbdda3d20164aeee05ce3563e73f4ab0f74e0408075"
+  }
+]

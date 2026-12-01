@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pandas as pd
@@ -51,7 +52,7 @@ def ledger_is_empty(path: str | Path) -> bool:
     path = Path(path)
     if not path.exists():
         return True
-    with _connect(path) as connection:
+    with closing(_connect(path)) as connection, connection:
         row = connection.execute("SELECT 1 FROM observation_versions LIMIT 1").fetchone()
     return row is None
 
@@ -97,9 +98,13 @@ def record_observations(
     source_kind: str,
     observed_at: str,
     observation_state: str,
+    *,
+    verified_earlier_receipt: bool = False,
 ) -> int:
     if frame.empty:
         return 0
+    if verified_earlier_receipt and (source_kind != "edb" or observation_state != "prospective"):
+        raise ValueError("只有已核验的EDB实收记录可以补充首见时间。")
     rows: list[tuple] = []
     for record in frame.to_dict(orient="records"):
         indicator_id = str(record.get("indicator_id", "")).strip()
@@ -129,7 +134,19 @@ def record_observations(
         )
     if not rows:
         return 0
-    with _connect(path) as connection:
+    # Ordinary re-fetches keep the first observation. An independently
+    # authenticated receipt can also establish an earlier prospective clock.
+    on_conflict = "last_seen_time=MAX(observation_versions.last_seen_time, excluded.last_seen_time)"
+    if verified_earlier_receipt:
+        on_conflict += """,
+            first_seen_time=CASE WHEN observation_versions.observation_state='prospective'
+                THEN MIN(observation_versions.first_seen_time, excluded.first_seen_time)
+                ELSE excluded.first_seen_time END,
+            observation_state='prospective',
+            payload_json=CASE WHEN observation_versions.observation_state!='prospective'
+                OR excluded.first_seen_time < observation_versions.first_seen_time
+                THEN excluded.payload_json ELSE observation_versions.payload_json END"""
+    with closing(_connect(path)) as connection, connection:
         connection.executemany(
             """
             INSERT INTO observation_versions(
@@ -138,8 +155,7 @@ def record_observations(
                 observation_state, payload_json
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(source_kind, indicator_id, data_date, payload_sha256)
-            DO UPDATE SET last_seen_time=excluded.last_seen_time
-            """,
+            DO UPDATE SET """ + on_conflict,
             rows,
         )
     return len(rows)
@@ -149,7 +165,7 @@ def load_observation_versions(path: str | Path) -> pd.DataFrame:
     path = Path(path)
     if not path.exists():
         return pd.DataFrame()
-    with _connect(path) as connection:
+    with closing(_connect(path)) as connection, connection:
         stored = pd.read_sql_query(
             """
             SELECT source_kind, indicator_id, data_date, payload_sha256,
