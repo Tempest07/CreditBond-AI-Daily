@@ -42,7 +42,10 @@ jobs:
       - name: Check Beijing interbank session
         id: session
         shell: pwsh
+        env:
+          TRIGGER_CRON_UTC: ${{ github.event.schedule }}
         run: |
+          Write-Host "Workflow trigger=$env:GITHUB_EVENT_NAME cron_utc=[$env:TRIGGER_CRON_UTC] run=$env:GITHUB_RUN_ID attempt=$env:GITHUB_RUN_ATTEMPT"
           if ($env:COLD_START -eq 'true' -and $env:VERIFY_ONLY -ne 'true') {
             throw 'Cold start is only available in verification mode.'
           }
