@@ -40,6 +40,22 @@ def report_for(key):
 
 
 class PairedPresentation(unittest.TestCase):
+    def test_settled_probabilities_remain_visible_when_ordinary_directions_tie(self):
+        from creditbond_ai.forecast_comparison_view import comparison_section, comparison_text
+        report = report_for("multi_model")
+        report["forecast_comparison_history"] = {
+            "baseline": {"direction_n": 0, "direction_hits": 0, "class_n": 4, "class_hits": 2, "brier": .51119},
+            "recent_fit": {"direction_n": 0, "direction_hits": 0, "class_n": 4, "class_hits": 3, "brier": .39991},
+        }
+        for view in [comparison_text([report]), comparison_section([report])]:
+            self.assertIn("到期收益率均持平", view)
+            self.assertNotIn("尚无到期记录", view)
+            self.assertIn("基线模型 2/4，误差 0.5112", view)
+            self.assertIn("近期拟合模型 3/4，误差 0.3999", view)
+        report["forecast_comparison_history"]["recent_fit"]["brier"] = float("nan")
+        with self.assertRaises(ValueError):
+            comparison_text([report])
+
     def test_each_chart_names_both_groups_and_its_actual_probabilities(self):
         from creditbond_ai.institutional_daily_report import _term_exhibits
         report = report_for("multi_model")

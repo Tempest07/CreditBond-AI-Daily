@@ -2707,7 +2707,7 @@ def _write_daily_html_dashboard(report: dict, path: str | Path) -> None:
         <div class="metric"><span>{'发报日' if previous_close else '预测日期'}</span><strong>{html.escape(report['signal_date'] if previous_close else (prediction_date or report.get("data_end", "")))}</strong></div>
         <div class="metric"><span>预测周期</span><strong>{html.escape(horizon or "未配置")} 个交易日</strong></div>
         <div class="metric"><span>数据范围</span><strong>{html.escape(report.get("data_start", ""))} 至 {html.escape(report.get("data_end", ""))}</strong></div>
-        <div class="metric"><span>特征数量</span><strong>{html.escape(str(report.get("features_shape", ["", ""])[1]))}</strong></div>
+        <div class="metric"><span>输入表列数（含日期）</span><strong>{html.escape(str(report.get("features_shape", ["", ""])[1]))}</strong></div>
       </div>
     </section>
 

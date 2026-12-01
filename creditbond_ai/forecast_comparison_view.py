@@ -68,13 +68,32 @@ def _record_text(report: dict) -> str:
     if history is None:
         return "已到期方向记录待提供"
     parts = []
+    class_results = []
     for key, name in GROUPS.items():
         stats = history[key]
         n, hits = stats["direction_n"], stats["direction_hits"]
         if not (isinstance(n, int) and isinstance(hits, int) and 0 <= hits <= n):
             raise ValueError(f"{name}的到期方向记录无效。")
-        parts.append(f"{name} {hits}/{n}" if n else f"{name}尚无到期记录")
-    return "已到期收益率方向猜对数 / 可评分期限数：" + "，".join(parts) + "。"
+        total = stats.get("class_n", 0)
+        if not isinstance(total, int) or total < 0:
+            raise ValueError(f"{name}的到期三类样本数无效。")
+        if n:
+            parts.append(f"{name} {hits}/{n}")
+        elif total:
+            parts.append(f"{name}到期收益率均持平")
+        else:
+            parts.append(f"{name}尚无到期记录")
+        if total:
+            correct, brier = stats.get("class_hits"), stats.get("brier")
+            if not (isinstance(correct, int) and 0 <= correct <= total and n <= total
+                    and isinstance(brier, (int, float)) and 0 <= brier <= 2):
+                raise ValueError(f"{name}的到期三类命中或概率误差无效。")
+            class_results.append(f"{name} {correct}/{total}，误差 {brier:.4f}")
+    direction = "已到期收益率方向猜对数 / 可评分期限数：" + "，".join(parts) + "。"
+    if not class_results:
+        return direction
+    return (direction + "\n按三类中概率最高的一项计分，" + "。".join(class_results)
+            + "。三项概率的平均误差用 Brier 分数衡量，越低越好。")
 
 
 def _window_text(report: dict) -> str:
@@ -103,8 +122,9 @@ def comparison_section(reports: list[dict]) -> str:
             body.append("<tr>" + "".join(f"<td>{escape(s)}</td>" for s in cells) + "</tr>")
         headers = ("期限", "模型", "收益率方向", "明显上行", "明显下行", "震荡", "门槛(bp)")
         head = "".join(f'<th scope="col">{s}</th>' for s in headers)
+        record = "<br>".join(escape(line) for line in _record_text(report).splitlines())
         tables.append(f"<h3>{name}</h3><div class=\"forecast-scroll\"><table><thead><tr>{head}</tr></thead>"
-                      f"<tbody>{''.join(body)}</tbody></table></div><p>{escape(_record_text(report))}</p>")
+                      f"<tbody>{''.join(body)}</tbody></table></div><p>{record}</p>")
     return (START + '<section class="forecast-comparison" aria-label="两组模型五日预测">'
             '<h2>基线模型与近期拟合模型</h2>'
             f'<p>{escape(_window_text(reports[0]))}</p>'

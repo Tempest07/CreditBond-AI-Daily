@@ -500,7 +500,7 @@ def write_institutional_daily_html(
     <div class="title-band"><p class="kicker">中国信用债 · 人工智能研究框架</p><h1>{_e(display_title)}</h1><p>{_e(window_caption)} · 四个期限独立建模、等权观察</p></div>
     <div class="executive">
       <div><h2>核心结论</h2><p class="executive-summary">{_e(summary.get('plain') or '暂无综合结论。')}</p><ul class="square-list"><li>综合方向：<strong class="{_tone(display_direction)}">{_e(display_direction)}</strong>，信号强度：{_e(display_strength)}。</li><li>严格信号：<strong>{_e(strict_signal)}</strong>；倾向展示与严格交易口径分开呈现。</li><li>本报告用于研究与决策辅助，不构成自动交易指令。</li></ul></div>
-      <aside class="summary-side"><span>综合方向</span><strong class="{_tone(display_direction)}">{_e(display_direction)}</strong><dl><div><dt>看空概率</dt><dd>{_pct(avg.get('看空'))}</dd></div><div><dt>看多概率</dt><dd>{_pct(avg.get('看多'))}</dd></div><div><dt>震荡概率</dt><dd>{_pct(avg.get('震荡'))}</dd></div><div><dt>特征数量</dt><dd>{_e((report.get('features_shape') or ['-', '-'])[1])}</dd></div><div><dt>历史数据</dt><dd>{_e(report.get('data_start'))} 至 {_e(report.get('data_end'))}</dd></div></dl></aside>
+      <aside class="summary-side"><span>综合方向</span><strong class="{_tone(display_direction)}">{_e(display_direction)}</strong><dl><div><dt>看空概率</dt><dd>{_pct(avg.get('看空'))}</dd></div><div><dt>看多概率</dt><dd>{_pct(avg.get('看多'))}</dd></div><div><dt>震荡概率</dt><dd>{_pct(avg.get('震荡'))}</dd></div><div><dt>输入表列数（含日期）</dt><dd>{_e((report.get('features_shape') or ['-', '-'])[1])}</dd></div><div><dt>历史数据</dt><dd>{_e(report.get('data_start'))} 至 {_e(report.get('data_end'))}</dd></div></dl></aside>
     </div>
     <div class="signal-tape">{_signal_tape(report)}</div>
   </header>
