@@ -2,21 +2,23 @@
 [CmdletBinding()]
 param(
     [string] $Bundle = (Join-Path $PSScriptRoot '../models/period_fit_v1.sealed'),
-    [string] $Destination = (Join-Path $PSScriptRoot '../models/period_fit')
+    [string] $Destination = (Join-Path $PSScriptRoot '../models/period_fit'),
+    [string] $KeyVariable = 'CREDITBOND_PERIOD_FIT_KEY_V1'
 )
 $ErrorActionPreference = 'Stop'
 if (Test-Path -LiteralPath $Destination) {
     throw "Model destination already exists: $Destination"
 }
-if (-not $env:CREDITBOND_PERIOD_FIT_KEY_V1) {
-    throw 'Missing the production recent-fit model key.'
+$encodedKey = [Environment]::GetEnvironmentVariable($KeyVariable)
+if (-not $encodedKey) {
+    throw "Missing the production model key: $KeyVariable"
 }
 $payload = [IO.File]::ReadAllBytes($Bundle)
 $magic = [Text.Encoding]::ASCII.GetBytes('CBPF1')
 if ($payload.Length -le 33 -or [Text.Encoding]::ASCII.GetString($payload,0,5) -ne 'CBPF1') {
-    throw 'Invalid recent-fit model bundle.'
+    throw 'Invalid production model bundle.'
 }
-$keyBytes = [Convert]::FromBase64String($env:CREDITBOND_PERIOD_FIT_KEY_V1)
+$keyBytes = [Convert]::FromBase64String($encodedKey)
 $nonce = [byte[]]::new(12)
 $tag = [byte[]]::new(16)
 $ciphertext = [byte[]]::new($payload.Length-33)

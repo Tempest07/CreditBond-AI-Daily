@@ -14,11 +14,12 @@ from pathlib import Path
 import pandas as pd
 
 from .daily_reflection import LABELS, PREVIOUS_CLOSE_SPEC, _report_dates
+from .forecast_groups import COMMON_GROUPS, GROUP_NAMES, groups_for_edition
 from .interbank_calendar import interbank_session_offset, is_interbank_trading_day, previous_interbank_trading_day
 from .model_editions import EDITION_IDENTITIES
 
 
-GROUPS = ("baseline", "recent_fit")
+GROUPS = COMMON_GROUPS  # original shared groups, kept for existing imports
 TARGETS = {f"{year}年": f"中债中短期票据到期收益率({'AAA+' if year == 20 else 'AAA'}):{year}年"
            for year in (3, 5, 10, 20)}
 
@@ -91,7 +92,7 @@ def _value(number):
 
 
 def prepare_delivery(out_dir, artifacts):
-    """Validate and freeze both editions and both groups before attempting delivery. No sent entry is created."""
+    """Freeze the complete current group roster for each edition before delivery."""
     hashes = {}
     predictions = []
     threshold = {}
@@ -112,9 +113,10 @@ def prepare_delivery(out_dir, artifacts):
             raise ValueError("两份实发日报须使用同一发报日和标准输入")
         hashes[edition] = {"json": _hash(content), **{k: _hash(Path(item[k]).read_bytes()) for k in ("html","pdf")}}
         groups = report["forecast_groups"]
-        if set(groups)!=set(GROUPS):
-            raise ValueError("当期实发日报须包含基线模型与近期拟合模型")
-        for name in GROUPS:
+        expected = groups_for_edition(edition)
+        if set(groups) != set(expected):
+            raise ValueError(f"{EDITION_IDENTITIES[edition][0]}当期实发须包含：" + "、".join(GROUP_NAMES[g] for g in expected))
+        for name in expected:
             terms = groups[name]["tenors"]
             if set(terms)!=set(TARGETS):
                 raise ValueError("每组实发预测须完整覆盖四个期限")
@@ -190,6 +192,24 @@ def recover_delivery(out_dir, prepared_path, provider_path):
     return confirm_delivery(out_dir,snapshot,accepted["id"],provider_receipt=accepted)
 
 
+def _check_close_evidence(gate, end, prices):
+    source = gate.get("settlement_source")
+    if source is None:  # The morning feature gate and older immutable settlements have their own evidence.
+        return
+    curves = source.get("curves", {})
+    if (gate.get("settlement_source_sha256") != _hash(_encode(source)) or source.get("valuation_date") != end
+            or source.get("unit") != "%" or set(curves) != set(TARGETS.values())):
+        raise ValueError("日终四条原始收件记录的日期、单位或摘要不符")
+    hashes = {}
+    for target, record in curves.items():
+        if (record["valuation_date"] != end
+                or Decimal(str(record["value"])) != Decimal(str(prices.at[end,target]))):
+            raise ValueError("日终原始收件记录与结算收益率或估值日不符")
+        hashes[record["indicator_id"]] = _hash(_encode(record))
+    if len(hashes) != 4 or hashes != gate.get("raw_curve_sha256"):
+        raise ValueError("日终逐条估值的收件摘要不匹配")
+
+
 def _settlement(delivery, prices, gate):
     snap=delivery["snapshot"]
     e=snap["evaluation_end_date"]
@@ -197,6 +217,7 @@ def _settlement(delivery, prices, gate):
         raise ValueError("历史实发账的第五个交易日与日历不一致")
     if e not in prices.index:
         return None
+    _check_close_evidence(gate, e, prices)
     scored=[]
     for row in snap["predictions"]:
         close=Decimal(str(prices.at[e,row["target_col"]]))
@@ -218,28 +239,85 @@ def _settlement(delivery, prices, gate):
                            brier=sum((p[k]-int(k==truth))**2 for k in LABELS)))
     result=dict(message_id=delivery["message_id"],snapshot_sha256=delivery["snapshot_sha256"],
                 signal_date=snap["signal_date"],valuation_date=snap["valuation_date"],evaluation_end_date=e,
-                observed_valuation_date=gate["valuation_date"],features_sha256=gate["features_sha256"],
+                observed_valuation_date=gate["valuation_date"],
                 observed_at_bj=gate.get("source_cutoff_bj"),raw_curve_sha256=gate.get("raw_curve_sha256",{}),rows=scored)
+    for field in ("features_sha256", "settlement_source_sha256", "settlement_source"):
+        if field in gate:
+            result[field] = gate[field]
     result["settlement_sha256"]=_hash(_encode(result))
     return result
 
 
-def matured_summary(out_dir, signal_day, features_csv, *, live_gate=None):
-    """Score only confirmed sent snapshots using quoted H5 endpoints; return cumulative reader-facing hits per edition."""
-    root=_journal(out_dir)
-    prices,gate=_market(out_dir,signal_day,features_csv,live_gate)
+def _empty_score():
+    return dict(direction_hits=0, direction_n=0, class_hits=0, class_n=0, large_direction_hits=0,
+                large_n=0, brier=None)
+
+
+def _empty_editions():
+    return {ed: {g: _empty_score() for g in groups_for_edition(ed)} for ed in EDITION_IDENTITIES}
+
+
+def _add_row(score, row):
+    hit = row["direction_hit"]
+    if hit is not None:
+        score["direction_n"] += 1
+        score["direction_hits"] += int(hit)
+    if row["actual_class"] != "震荡":
+        score["large_n"] += 1
+        score["large_direction_hits"] += int(hit)
+    score["class_hits"] += int(row["class_hit"])
+    score["class_n"] += 1
+    score["brier"] = (score["brier"] or 0) + row["brier"]
+
+
+def _issue_scores(rows):
+    # Read the actual roster from the accepted message. Old emails have two groups in both editions.
+    by_edition = {ed: {} for ed in EDITION_IDENTITIES}
+    tenors = {}
+    for row in rows:
+        ed, group, term = row["edition"], row["group"], row["tenor"]
+        seen = tenors.setdefault((ed, group), set())
+        if group not in groups_for_edition(ed) or term not in TARGETS or term in seen:
+            raise ValueError("到期实发组、版本或期限无效或重复")
+        seen.add(term)
+        if group not in by_edition[ed]:
+            by_edition[ed][group] = _empty_score()
+        _add_row(by_edition[ed][group], row)
+    if any(s != set(TARGETS) for s in tenors.values()):
+        raise ValueError("到期实发组的四个期限不完整")
+    for ed, groups in by_edition.items():
+        if set(groups) not in (set(COMMON_GROUPS), set(groups_for_edition(ed))):
+            raise ValueError("到期实发模型组不完整")
+    return by_edition
+
+
+def _merge_score(total, issue):
+    for key in ("direction_hits", "direction_n", "class_hits", "class_n", "large_direction_hits", "large_n"):
+        total[key] += issue[key]
+    total["brier"] = (total["brier"] or 0) + issue["brier"]
+
+
+def _finish_score(score):
+    score["direction_accuracy"] = score["direction_hits"] / score["direction_n"] if score["direction_n"] else None
+    if score["class_n"]:
+        score["brier"] /= score["class_n"]
+
+
+def _summarize_market(out_dir, prices, gate):
+    root = _journal(out_dir)
     v=gate["valuation_date"]
     latest=[]
     pending=0
     count=0
-    editions={ed:{group:dict(direction_hits=0,direction_n=0,class_hits=0,class_n=0,large_direction_hits=0,
-                            large_n=0,brier=None) for group in GROUPS} for ed in EDITION_IDENTITIES}
+    editions = _empty_editions()
+    comparable_editions = _empty_editions()
+    issues = {ed: [] for ed in EDITION_IDENTITIES}
     for file in sorted((root/"deliveries").glob("*.json")):
         receipt=_read(file)
         snap=receipt["snapshot"]
         if _hash(_encode(snap))!=receipt["snapshot_sha256"] or file.stem!=_hash(receipt["message_id"].encode()):
             raise ValueError("实发快照与消息ID或哈希不符")
-        if snap["signal_date"]>=str(signal_day):
+        if snap["signal_date"]>v:
             continue
         if snap["evaluation_end_date"]>v:
             pending+=1
@@ -261,22 +339,47 @@ def matured_summary(out_dir, signal_day, features_csv, *, live_gate=None):
         count+=1
         if result["observed_valuation_date"]==v:
             latest.append(result)
-        for r in result["rows"]:
-            s=editions[r["edition"]][r["group"]]
-            if r["direction_hit"] is not None:
-                s["direction_n"]+=1
-                s["direction_hits"]+=int(r["direction_hit"])
-            if r["actual_class"]!="震荡":
-                s["large_n"]+=1
-                s["large_direction_hits"]+=int(r["direction_hit"])
-            s["class_hits"]+=int(r["class_hit"])
-            s["class_n"]+=1
-            s["brier"]=(s["brier"] or 0)+r["brier"]
-    for groups in editions.values():
-        for scores in groups.values():
-            if scores["class_n"]:
-                scores["brier"]/=scores["class_n"]
-    return dict(valuation_date=v,settled_deliveries=count,pending_deliveries=pending,editions=editions,latest=latest)
+        for ed, groups in _issue_scores(result["rows"]).items():
+            comparable = set(groups) == set(groups_for_edition(ed))
+            for name, score in groups.items():
+                _merge_score(editions[ed][name], score)
+                if comparable:
+                    _merge_score(comparable_editions[ed][name], score)
+                _finish_score(score)
+            issues[ed].append(dict(signal_date=snap["signal_date"], evaluation_end_date=snap["evaluation_end_date"],
+                                   message_id=receipt["message_id"], groups=groups))
+    for totals in (editions, comparable_editions):
+        for groups in totals.values():
+            for score in groups.values():
+                _finish_score(score)
+    latest_issues = {}
+    for ed, records in issues.items():
+        records.sort(key=lambda r: (r["signal_date"], r["message_id"]))
+        latest_issues[ed] = [r for r in records if r["signal_date"] == records[-1]["signal_date"]]
+    return dict(valuation_date=v, settled_deliveries=count, pending_deliveries=pending,
+                editions=editions, comparable_editions=comparable_editions, issues=issues,
+                latest_issues=latest_issues, latest=latest)
+
+
+def matured_summary(out_dir, signal_day, features_csv, *, live_gate=None):
+    """Morning reports can only settle through their verified previous close."""
+    prices, gate = _market(out_dir, signal_day, features_csv, live_gate)
+    return _summarize_market(out_dir, prices, gate)
+
+
+def mature_at_close(out_dir, valuation_day, prices, gate):
+    """Settle receipts through a verified interbank close, without creating a report or a send."""
+    v = date.fromisoformat(str(valuation_day)).isoformat()
+    if (not is_interbank_trading_day(date.fromisoformat(v)) or gate.get("valuation_date") != v
+            or gate.get("passed") is not True or gate.get("observation_store_compared") is not True
+            or gate.get("feature_spec_version") != PREVIOUS_CLOSE_SPEC or not gate.get("raw_curve_sha256")
+            or not gate.get("source_cutoff_bj") or not gate.get("settlement_source_sha256", gate.get("features_sha256"))):
+        raise ValueError("收盘结算需要当期交易日、原始报价及已核验的收件凭据")
+    daily = prices.loc[:, list(TARGETS.values())].copy()
+    daily.index = [pd.Timestamp(t).date().isoformat() for t in daily.index]
+    if daily.empty or daily.index.has_duplicates or not daily.index.is_monotonic_increasing or daily.index[-1] != v:
+        raise ValueError("收盘结算行情必须按开市日排列并包含本次估值日")
+    return _summarize_market(out_dir, daily, gate)
 
 
 if __name__ == "__main__":

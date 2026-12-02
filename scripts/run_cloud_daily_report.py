@@ -354,6 +354,8 @@ def main() -> int:
     history = matured_summary(out_dir, today.isoformat(), canonical_path, live_gate=live_gate)
     for item, report in zip(artifacts, reports, strict=True):
         report["forecast_comparison_history"] = history["editions"][item["key"]]
+        report["forecast_comparison_comparable_history"] = history["comparable_editions"][item["key"]]
+        report["forecast_comparison_latest_issues"] = history["latest_issues"][item["key"]]
         item["json"].write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf8")
         write_daily_html(report, item["html"])
         write_daily_markdown(report, report["markdown_report_path"])
@@ -402,7 +404,7 @@ def main() -> int:
             "--report",
             str(primary["html"]),
             "--subject",
-            f"信用债AI日报｜基线模型与近期拟合模型 {today.isoformat()}（估值截至{data_end.isoformat()}）",
+            f"信用债AI日报 {today.isoformat()}（估值截至{data_end.isoformat()}）",
         ]
         for item in artifacts:
             email_cmd += ["--pdf", str(item["pdf"]), "--edition-json", str(item["json"])]

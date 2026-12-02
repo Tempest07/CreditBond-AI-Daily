@@ -23,6 +23,7 @@ if str(ROOT) not in sys.path:
 from creditbond_ai.forecast_comparison_view import (
     START, END, add_editions_html, check_edition_html, checked_editions, comparison_text, edition_key,
 )
+from creditbond_ai.forecast_groups import FORMULA_RESIDUAL, GROUP_NAMES
 
 
 RESEND_ENDPOINT = "https://api.resend.com/emails"
@@ -124,14 +125,14 @@ def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | 
     reports = []
     edition_reports = {p: json.loads(snapshot[p]) for p in edition_paths}
     if edition_paths or "forecast_groups" in report:
-        reports = checked_editions([edition_reports[p] for p in edition_paths], report)
+        reports = checked_editions([edition_reports[p] for p in edition_paths], report, require_current=True)
         for p in edition_paths:
             check_edition_html(snapshot[edition_html[p]].decode("utf8"), edition_reports[p])
         if len(pdf_paths) != 2 or any(p.suffix.lower() != ".pdf" for p in pdf_paths):
             raise ValueError("同一期日报必须附两份 PDF，每架构一份。")
     if not args.dry_run:
         if not reports:
-            raise ValueError("正式发件需提供两版基线与近期拟合模型的完整日报。")
+            raise ValueError("正式发件需提供两种架构当期全部模型组的日报。")
         receipt_editions = validate_issued_artifacts(report, json_path, report_path, pdf_paths, edition_paths, snapshot=snapshot)
         pdf_by_hash = {hashlib.sha256(snapshot[p]).hexdigest(): p for p in pdf_paths}
         for p in edition_paths:
@@ -152,6 +153,8 @@ def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | 
         plain_text = comparison_text(reports) + "\n\n" + _plain_text_from_html(body_context)
         if "基线模型" not in subject or "近期拟合模型" not in subject:
             subject += "｜基线模型与近期拟合模型"
+        if GROUP_NAMES[FORMULA_RESIDUAL] not in subject:
+            subject += "｜多模型版另含" + GROUP_NAMES[FORMULA_RESIDUAL]
     else:
         plain_text = _plain_text_from_html(report_html)
     report_html = _inject_email_css(report_html)

@@ -16,8 +16,10 @@ sys.path.insert(0, str(Path(__file__).absolute().parent))
 import publish_daily_site as site
 import send_daily_report_resend as mail
 from creditbond_ai.forecast_comparison_view import (
-    EDITION_IDENTITIES, GROUPS, START, TENORS, add_comparison_html, checked_editions,
+    EDITION_IDENTITIES, START, TENORS, add_comparison_html, check_edition_html, checked_editions,
+    comparison_markdown, comparison_section, comparison_text, tenor_comparison_tables,
 )
+from creditbond_ai.forecast_groups import COMMON_GROUPS, FORMULA_RESIDUAL, GROUP_NAMES, groups_for_edition
 
 ORIGINAL = '<html><head></head><body><h1>市场判断</h1><div class="executive"><h2>核心结论</h2></div></body></html>'
 
@@ -26,10 +28,11 @@ def report_for(key):
     report = {"signal_date": "2026-12-01", "valuation_date": "2026-11-30", "evaluation_end_date": "2026-12-07",
               "features_sha256": "acceptance-test", "model_edition": {"key": key}, "forecast_groups": {},
               "forecast_comparison_history": {}}
-    for index, (group_key, display) in enumerate(GROUPS.items()):
+    for index, group_key in enumerate(groups_for_edition(key)):
+        display = GROUP_NAMES[group_key]
         terms = {}
         for tenor in TENORS:
-            up = .2 + .4 * index
+            up = (.2, .6, .45)[index]
             rating = "AAA+" if tenor == "20年" else "AAA"
             terms[tenor] = {"target_col": f"中债中短期票据到期收益率({rating}):{tenor}", "theta_bp": 3,
                             "direction": "收益率上行" if up > .3 else "收益率下行",
@@ -41,11 +44,11 @@ def report_for(key):
 
 class PairedPresentation(unittest.TestCase):
     def test_settled_probabilities_remain_visible_when_ordinary_directions_tie(self):
-        from creditbond_ai.forecast_comparison_view import comparison_section, comparison_text
         report = report_for("multi_model")
         report["forecast_comparison_history"] = {
             "baseline": {"direction_n": 0, "direction_hits": 0, "class_n": 4, "class_hits": 2, "brier": .51119},
             "recent_fit": {"direction_n": 0, "direction_hits": 0, "class_n": 4, "class_hits": 3, "brier": .39991},
+            FORMULA_RESIDUAL: {"direction_n": 0, "direction_hits": 0, "class_n": 4, "class_hits": 1, "brier": .5612},
         }
         for view in [comparison_text([report]), comparison_section([report])]:
             self.assertIn("到期收益率均持平", view)
@@ -56,23 +59,32 @@ class PairedPresentation(unittest.TestCase):
         with self.assertRaises(ValueError):
             comparison_text([report])
 
-    def test_each_chart_names_both_groups_and_its_actual_probabilities(self):
+    def test_each_chart_names_its_groups_and_actual_probabilities(self):
         from creditbond_ai.institutional_daily_report import _term_exhibits
         report = report_for("multi_model")
         report["market_snapshot"] = {"tenors": [{"label": term} for term in TENORS]}
         report["forecast_groups"]["recent_fit"]["tenors"]["20年"]["probabilities"] = {
             "看空": .77, "看多": .13, "震荡": .10}
+        full_html = add_comparison_html(ORIGINAL.replace("</body>", _term_exhibits(report) + "</body>"), report)
+        check_edition_html(full_html, report)
+        with self.assertRaisesRegex(ValueError, "期限图"):
+            check_edition_html(full_html.replace("<td>77.0%</td>", "<td>77.1%</td>"), report)
         exhibits = _term_exhibits(report).split('<article class="exhibit">')[1:]
         self.assertEqual(len(exhibits), 4)
         for exhibit in exhibits:
             self.assertEqual(exhibit.count('class="forecast-detail"'), 1)
             self.assertIn('<th scope="row">基线模型</th><td>收益率下行</td><td>20.0%</td>', exhibit)
             self.assertIn('<th scope="row">近期拟合模型</th><td>收益率上行</td>', exhibit)
+            self.assertIn('<th scope="row">公式估计＋模型纠错</th><td>收益率上行</td><td>45.0%</td>', exhibit)
             self.assertIn("基线模型严格口径", exhibit)
         self.assertNotIn("77.0%", exhibits[0])
         self.assertIn("<td>77.0%</td><td>13.0%</td><td>10.0%</td>", exhibits[3])
         del report["forecast_groups"]
         self.assertNotIn("forecast-detail", _term_exhibits(report))
+        single = report_for("single_model_multi_seed")
+        self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], comparison_markdown(single))
+        for table in tenor_comparison_tables(single).values():
+            self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], table)
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -114,10 +126,12 @@ class PairedPresentation(unittest.TestCase):
         for name, _detail in EDITION_IDENTITIES.values():
             self.assertIn(name, payload["html"])
             self.assertIn(name, payload["text"])
-        for name in GROUPS.values():
+        for key, name in GROUP_NAMES.items():
             self.assertIn(name, payload["subject"])
             for tenor in TENORS:
-                self.assertEqual(payload["text"].count(f"{tenor} {name} 收益率"), 2)
+                self.assertEqual(payload["text"].count(f"{tenor} {name} 收益率"), 1 if key == FORMULA_RESIDUAL else 2)
+        single_section = payload["html"].split("<h3>单模型多种子版</h3>", 1)[1].split("</section>", 1)[0]
+        self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], single_section)
         self.assertIn("基线模型尚无到期记录", payload["html"])
         self.assertIn("近期拟合模型 2/3", payload["text"])
         self.assertIn("明显上行 20.0%，明显下行 30.0%，震荡 50.0%", payload["text"])
@@ -141,6 +155,45 @@ class PairedPresentation(unittest.TestCase):
         self.args.edition_json.pop()
         with self.assertRaises(ValueError):
             mail.build_payload(self.args)
+
+    def test_archived_two_group_report_renders_but_cannot_be_sent_as_current(self):
+        archived = copy.deepcopy(self.reports["multi_model"])
+        del archived["forecast_groups"][FORMULA_RESIDUAL]
+        del archived["forecast_comparison_history"][FORMULA_RESIDUAL]
+        self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], add_comparison_html(ORIGINAL, archived))
+        with self.assertRaises(ValueError):
+            checked_editions([archived, self.primary], self.primary, require_current=True)
+        wrong = copy.deepcopy(self.primary)
+        wrong["forecast_groups"][FORMULA_RESIDUAL] = self.reports["multi_model"]["forecast_groups"][FORMULA_RESIDUAL]
+        with self.assertRaises(ValueError):
+            add_comparison_html(ORIGINAL, wrong)
+        wrong = copy.deepcopy(self.reports["multi_model"])
+        wrong["forecast_groups"][FORMULA_RESIDUAL]["tenors"]["5年"]["theta_bp"] += 1
+        with self.assertRaisesRegex(ValueError, "门槛"):
+            add_comparison_html(ORIGINAL, wrong)
+
+    def test_three_group_history_compares_only_coissued_forecasts_and_shows_last_issue(self):
+        multi = self.reports["multi_model"]
+        multi["forecast_comparison_history"]["baseline"] = {"direction_hits": 7, "direction_n": 11}
+        latest = {"baseline": {"direction_hits": 2, "direction_n": 3},
+                  "recent_fit": {"direction_hits": 3, "direction_n": 3},
+                  FORMULA_RESIDUAL: {"direction_hits": 1, "direction_n": 3}}
+        multi["forecast_comparison_comparable_history"] = latest
+        multi["forecast_comparison_latest_issues"] = [
+            {"signal_date": "2026-12-02", "evaluation_end_date": "2026-12-08", "message_id": "accepted", "groups": latest},
+        ]
+        for text in comparison_text([multi]), comparison_section([multi]), comparison_markdown(multi):
+            self.assertIn("基线模型 7/11（63.6%）", text)
+            self.assertIn("三组共同实发期间的方向正确率 基线模型 2/3（66.7%）", text)
+            self.assertIn("最近到期实发 2026-12-02，2026-12-08 收盘验收", text)
+            self.assertIn("公式估计＋模型纠错 1/3（33.3%）", text)
+        # Prior issues predate the third model. Keep their realized groups and denominators.
+        multi["forecast_comparison_latest_issues"][0]["groups"] = {k: latest[k] for k in COMMON_GROUPS}
+        multi["forecast_comparison_comparable_history"] = {k: {"direction_hits": 0, "direction_n": 0} for k in latest}
+        text = comparison_text([multi])
+        self.assertIn("三组共同实发的日报尚无到期记录", text)
+        last_line = next(line for line in text.splitlines() if line.startswith("最近到期实发"))
+        self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], last_line)
 
     @patch("send_daily_report_resend.datetime")
     def test_live_gate_binds_both_json_and_both_attachments(self, clock):

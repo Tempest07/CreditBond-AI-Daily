@@ -1,4 +1,4 @@
-"""Reader-facing projections of the two accepted forecast groups in a daily report."""
+"""Reader-facing projections of the forecast groups actually issued in each edition."""
 from __future__ import annotations
 
 from html import escape
@@ -6,9 +6,11 @@ import math
 import re
 
 from .model_editions import EDITION_IDENTITIES
+from .forecast_groups import COMMON_GROUPS, FORMULA_RESIDUAL, GROUP_NAMES, groups_for_edition
 
 
-GROUPS = {"baseline": "基线模型", "recent_fit": "近期拟合模型"}
+# Reports archived before the formula group's introduction shared these two groups.
+GROUPS = {key: GROUP_NAMES[key] for key in COMMON_GROUPS}
 TENORS = ("3年", "5年", "10年", "20年")
 CLASSES = ("看空", "看多", "震荡")
 START = "<!-- forecast-comparison:start -->"
@@ -22,7 +24,7 @@ def edition_key(report: dict) -> str:
     return key
 
 
-def checked_editions(reports: list[dict], primary: dict) -> list[dict]:
+def checked_editions(reports: list[dict], primary: dict, *, require_current: bool = False) -> list[dict]:
     keys = [edition_key(r) for r in reports]
     if len(keys) != 2 or set(keys) != set(EDITION_IDENTITIES):
         raise ValueError("同一期日报必须同时包含两种模型版本，且每版仅一份。")
@@ -31,20 +33,40 @@ def checked_editions(reports: list[dict], primary: dict) -> list[dict]:
             raise ValueError(f"两版日报的 {field} 不一致或缺失。")
     if next(r for r in reports if edition_key(r) == edition_key(primary)) != primary:
         raise ValueError("主报告与同版报告原件不一致。")
+    for report in reports:
+        _group_keys(report, require_current=require_current)
     return sorted(reports, key=lambda r: list(EDITION_IDENTITIES).index(edition_key(r)))
+
+
+def _group_keys(report: dict, *, require_current: bool = False) -> tuple[str, ...]:
+    expected = groups_for_edition(edition_key(report))
+    actual = set(report["forecast_groups"])
+    if actual == set(expected):
+        return expected
+    if not require_current and actual == set(COMMON_GROUPS):
+        return COMMON_GROUPS
+    raise ValueError(f"{EDITION_IDENTITIES[edition_key(report)][0]}的模型组缺失或不符。")
+
+
+def comparison_title(reports: list[dict]) -> str:
+    if any(FORMULA_RESIDUAL in _group_keys(report) for report in reports):
+        return "五个交易日预测对照"
+    return "基线模型与近期拟合模型"
 
 
 def _rows(report: dict):
     groups = report["forecast_groups"]
-    if set(groups) != set(GROUPS):
-        raise ValueError("报告须包含基线模型与近期拟合模型。")
-    for group_key, name in GROUPS.items():
+    keys = _group_keys(report)
+    for group_key in keys:
+        name = GROUP_NAMES[group_key]
         group = groups[group_key]
         if group["display_name"] != name or set(group["tenors"]) != set(TENORS):
             raise ValueError(f"{name}的名称或期限与日报约定不符。")
     for tenor in TENORS:
         rating = "AAA+" if tenor == "20年" else "AAA"
-        for group_key, name in GROUPS.items():
+        threshold = None
+        for group_key in keys:
+            name = GROUP_NAMES[group_key]
             value = groups[group_key]["tenors"][tenor]
             if value["target_col"] != f"中债中短期票据到期收益率({rating}):{tenor}":
                 raise ValueError(f"{name}的{tenor}预测对象不符。")
@@ -55,12 +77,25 @@ def _rows(report: dict):
             if not (all(0 <= p <= 1 for p in probs) and abs(sum(probs) - 1) < 1e-5
                     and math.isfinite(theta) and theta > 0):
                 raise ValueError(f"{name}的{tenor}概率或基点门槛无效。")
+            if threshold is not None and abs(theta - threshold) > 1e-7:
+                raise ValueError(f"同一期限{tenor}的明显行情门槛不一致。")
+            threshold = theta
             direction = value["direction"]
-            if direction not in {"收益率上行", "收益率下行"} or (
-                probs[0] != probs[1] and (direction == "收益率上行") != (probs[0] > probs[1])
-            ):
+            if direction != ("收益率上行" if probs[0] >= probs[1] else "收益率下行"):
                 raise ValueError(f"{name}的{tenor}方向与上/下行概率不符。")
             yield tenor, name, direction, theta, probs
+
+
+def _direction_result(key: str, stats: dict, *, percentage: bool, settled: bool = False) -> str:
+    name = GROUP_NAMES[key]
+    n, hits = stats["direction_n"], stats["direction_hits"]
+    if not (isinstance(n, int) and isinstance(hits, int) and 0 <= hits <= n):
+        raise ValueError(f"{name}的到期方向记录无效。")
+    if n:
+        return f"{name} {hits}/{n}" + (f"（{hits/n:.1%}）" if percentage else "")
+    if settled or stats.get("class_n"):
+        return f"{name}到期收益率均持平"
+    return f"{name}尚无到期记录"
 
 
 def _record_text(report: dict) -> str:
@@ -69,27 +104,41 @@ def _record_text(report: dict) -> str:
         return "已到期方向记录待提供"
     parts = []
     class_results = []
-    for key, name in GROUPS.items():
+    keys = _group_keys(report)
+    three_groups = FORMULA_RESIDUAL in keys
+    for key in keys:
+        name = GROUP_NAMES[key]
         stats = history[key]
-        n, hits = stats["direction_n"], stats["direction_hits"]
-        if not (isinstance(n, int) and isinstance(hits, int) and 0 <= hits <= n):
-            raise ValueError(f"{name}的到期方向记录无效。")
+        n = stats["direction_n"]
         total = stats.get("class_n", 0)
         if not isinstance(total, int) or total < 0:
             raise ValueError(f"{name}的到期三类样本数无效。")
-        if n:
-            parts.append(f"{name} {hits}/{n}")
-        elif total:
-            parts.append(f"{name}到期收益率均持平")
-        else:
-            parts.append(f"{name}尚无到期记录")
+        parts.append(_direction_result(key, stats, percentage=three_groups))
         if total:
             correct, brier = stats.get("class_hits"), stats.get("brier")
             if not (isinstance(correct, int) and 0 <= correct <= total and n <= total
                     and isinstance(brier, (int, float)) and 0 <= brier <= 2):
                 raise ValueError(f"{name}的到期三类命中或概率误差无效。")
             class_results.append(f"{name} {correct}/{total}，误差 {brier:.4f}")
-    direction = "已到期收益率方向猜对数 / 可评分期限数：" + "，".join(parts) + "。"
+    label = "累计实发方向正确率（命中/可评）" if three_groups else "已到期收益率方向猜对数 / 可评分期限数："
+    direction = label + "，".join(parts) + "。"
+    if three_groups:
+        comparable = report.get("forecast_comparison_comparable_history")
+        if comparable is not None:
+            if not any(comparable[k]["direction_n"] or comparable[k].get("class_n") for k in keys):
+                direction += "\n三组共同实发的日报尚无到期记录。"
+            else:
+                results = [_direction_result(k, comparable[k], percentage=True) for k in keys]
+                direction += "\n三组共同实发期间的方向正确率 " + "，".join(results) + "。"
+        latest = report.get("forecast_comparison_latest_issues", [])
+        for issue in latest:
+            groups = issue["groups"]
+            if set(groups) not in (set(COMMON_GROUPS), set(keys)):
+                raise ValueError("最近到期日报的实发模型组不符。")
+            results = [_direction_result(k, groups[k], percentage=True, settled=True) for k in keys if k in groups]
+            receipt = f"（回执 {issue['message_id']}）" if len(latest) > 1 else ""
+            direction += (f"\n最近到期实发 {issue['signal_date']}{receipt}，{issue['evaluation_end_date']} 收盘验收。"
+                          + "，".join(results) + "。")
     if not class_results:
         return direction
     return (direction + "\n按三类中概率最高的一项计分，" + "。".join(class_results)
@@ -102,7 +151,7 @@ def _window_text(report: dict) -> str:
 
 
 def comparison_text(reports: list[dict]) -> str:
-    lines = ["基线模型与近期拟合模型", _window_text(reports[0])]
+    lines = [comparison_title(reports), _window_text(reports[0])]
     for report in reports:
         lines.append(EDITION_IDENTITIES[edition_key(report)][0])
         for tenor, name, direction, theta, probs in _rows(report):
@@ -112,21 +161,66 @@ def comparison_text(reports: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def comparison_markdown(report: dict) -> str:
+    if FORMULA_RESIDUAL in _group_keys(report):
+        rows = ["## " + comparison_title([report]), "",
+                "各格依次为收益率方向及明显上行 / 明显下行 / 震荡的概率。", "",
+                "| 期限 | " + " | ".join(GROUP_NAMES[k] for k in _group_keys(report)) + " |",
+                "|---|---|---|---|"]
+        by_tenor = {tenor: [] for tenor in TENORS}
+        for tenor, _, direction, _, probabilities in _rows(report):
+            by_tenor[tenor].append(direction + " " + " / ".join(f"{p:.2%}" for p in probabilities))
+        rows.extend(f"| {tenor} | " + " | ".join(cells) + " |" for tenor, cells in by_tenor.items())
+        rows.extend(["", _record_text(report)])
+    else:
+        rows = ["## " + comparison_title([report]), "",
+                "| 模型 | 期限 | 收益率方向 | 明显上行 | 明显下行 | 震荡 |",
+                "|---|---|---|---:|---:|---:|"]
+        for group in report["forecast_groups"].values():
+            for tenor, term in group["tenors"].items():
+                probabilities = term["probabilities"]
+                rows.append(f"| {group['display_name']} | {tenor} | {term['direction']} | "
+                            + " | ".join(f"{probabilities[k]:.2%}" for k in CLASSES) + " |")
+    return "\n".join(rows)
+
+
+def _three_group_table(report: dict) -> str:
+    keys = _group_keys(report)
+    head = "".join(f'<th scope="col">{GROUP_NAMES[k]}</th>' for k in keys)
+    by_tenor = {tenor: [] for tenor in TENORS}
+    for tenor, _, direction, theta, probabilities in _rows(report):
+        cells = by_tenor[tenor]
+        if not cells:
+            cells.append(f'<th scope="row">{tenor}<br><small>{theta:g} bp</small></th>')
+        values = " / ".join(f"{p:.1%}" for p in probabilities)
+        cells.append(f"<td><strong>{direction}</strong><br>{values}</td>")
+    body = "".join(f"<tr>{''.join(cells)}</tr>" for cells in by_tenor.values())
+    return ('<div class="forecast-scroll"><table class="three-forecast-groups">'
+            '<caption>各格依次为明显上行 / 明显下行 / 震荡的概率</caption>'
+            f'<thead><tr><th scope="col">期限 / 门槛</th>{head}</tr></thead>'
+            f"<tbody>{body}</tbody></table></div>")
+
+
 def comparison_section(reports: list[dict]) -> str:
     tables = []
     for report in reports:
         name = EDITION_IDENTITIES[edition_key(report)][0]
+        record = "<br>".join(escape(line) for line in _record_text(report).splitlines())
+        if FORMULA_RESIDUAL in _group_keys(report):
+            tables.append(f"<h3>{name}</h3>{_three_group_table(report)}<p>{record}</p>")
+            continue
         body = []
         for tenor, method, direction, theta, probabilities in _rows(report):
             cells = [tenor, method, direction, *(f"{p:.1%}" for p in probabilities), f"{theta:g}"]
             body.append("<tr>" + "".join(f"<td>{escape(s)}</td>" for s in cells) + "</tr>")
         headers = ("期限", "模型", "收益率方向", "明显上行", "明显下行", "震荡", "门槛(bp)")
         head = "".join(f'<th scope="col">{s}</th>' for s in headers)
-        record = "<br>".join(escape(line) for line in _record_text(report).splitlines())
         tables.append(f"<h3>{name}</h3><div class=\"forecast-scroll\"><table><thead><tr>{head}</tr></thead>"
                       f"<tbody>{''.join(body)}</tbody></table></div><p>{record}</p>")
-    return (START + '<section class="forecast-comparison" aria-label="两组模型五日预测">'
-            '<h2>基线模型与近期拟合模型</h2>'
+    title = comparison_title(reports)
+    aria = "五个交易日预测对照" if title == "五个交易日预测对照" else "两组模型五日预测"
+    return (START + f'<section class="forecast-comparison" aria-label="{aria}">'
+            f'<h2>{title}</h2>'
             f'<p>{escape(_window_text(reports[0]))}</p>'
             '<p>方向取上行和下行概率较高的一侧。变动幅度超过该期限门槛算明显上行或下行，'
             '其余算震荡。3、5、10年为AAA中短期票据，20年为AAA+中短期票据。</p>'
@@ -134,7 +228,7 @@ def comparison_section(reports: list[dict]) -> str:
 
 
 def tenor_comparison_tables(report: dict) -> dict[str, str]:
-    """Show both sets of five-day probabilities beside each tenor chart."""
+    """Show each issued group's five-day probabilities beside its tenor chart."""
     rows = {tenor: [] for tenor in TENORS}
     for tenor, name, direction, _, probabilities in _rows(report):
         cells = [f'<th scope="row">{escape(name)}</th>', f"<td>{escape(direction)}</td>"]
@@ -156,6 +250,9 @@ STYLE = """<style id="forecast-comparison-style">
 .forecast-comparison th:nth-child(-n+3),.forecast-comparison td:nth-child(-n+3) {text-align:left}
 .forecast-comparison tbody tr:nth-child(4n+3),.forecast-comparison tbody tr:nth-child(4n) {background:#f5f8fa}
 .forecast-scroll {overflow-x:auto}
+.forecast-comparison .three-forecast-groups caption {text-align:left;color:#344859;padding:3px 0}
+.forecast-comparison .three-forecast-groups :is(th,td) {text-align:left;vertical-align:top}
+.forecast-comparison .three-forecast-groups tbody th {font-weight:600}
 .forecast-detail {width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
 .forecast-detail caption {text-align:left;color:#122e46;font-weight:700;padding:7px 0 3px}
 .forecast-detail th,.forecast-detail td {padding:4px 5px;text-align:right;white-space:nowrap}
@@ -201,3 +298,10 @@ def add_editions_html(html_text: str, reports: list[dict]) -> str:
 def check_edition_html(html_text: str, report: dict) -> None:
     if html_text.count(START) != 1 or comparison_section([report]) not in html_text:
         raise ValueError("单架构 HTML 对照表与报告 JSON 不一致。")
+    if FORMULA_RESIDUAL in _group_keys(report) and report.get("market_snapshot", {}).get("tenors"):
+        expected = tenor_comparison_tables(report)
+        cards = re.findall(r'<article class="exhibit">(.*?)</article>', html_text, re.S)
+        terms = [row["label"] for row in report["market_snapshot"]["tenors"]]
+        if (len(cards) != len(TENORS) or len(terms) != len(TENORS) or set(terms) != set(TENORS)
+                or any(expected[tenor] not in card for tenor, card in zip(terms, cards))):
+            raise ValueError("多模型版期限图下的实发概率与报告 JSON 不一致。")

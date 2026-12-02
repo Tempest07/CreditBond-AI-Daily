@@ -11,11 +11,15 @@ import re
 import subprocess
 from zipfile import ZipFile
 
-from .paired_delivery import PREVIOUS_CLOSE_SPEC, _encode, _hash, _journal, _read, _store, delivery_entry
+import pandas as pd
+
+from .paired_delivery import (PREVIOUS_CLOSE_SPEC, _encode, _hash, _issue_scores, _journal, _read,
+                              _settlement, _store, delivery_entry)
 
 
 FULL = "creditbond-ai-daily-report"
 RECOVERY = "creditbond-delivery-recovery-"
+CLOSE = "creditbond-h5-close"
 FIRST_ACCEPTED = "2026-12-01T13:22:32Z"
 FIRST_FILE = "43c7436553a0aa921dac48fa9df956bf5edeb1950ac6514056f7aaf9137bc95c.json"
 FIRST_PREPARED = "75dbad62317b6f0d7ed195d9b3fdb0756415d38c8b2f47e3110c5de21886b10d"
@@ -30,6 +34,40 @@ def check_entry(name, entry):
             or expected["snapshot_sha256"] != entry["snapshot_sha256"] or expected["acceptance"] != entry["acceptance"]
             or len(entry["acceptance"].get("pdf_sha256", [])) != 2):
         raise ValueError("实发归档的附件、消息ID或快照校验失败")
+
+
+def _check_settlement(item, linked):
+    unsigned = {k:v for k,v in item.items() if k != "settlement_sha256"}
+    if (item["snapshot_sha256"] != linked["snapshot_sha256"] or item["message_id"] != linked["message_id"]
+            or _hash(_encode(unsigned)) != item["settlement_sha256"]):
+        raise ValueError("历史结算与实发记录不一致")
+    snap = linked["snapshot"]
+    end = snap["evaluation_end_date"]
+    if (any(item[k] != snap[k] for k in ("signal_date", "valuation_date", "evaluation_end_date"))
+            or item["observed_valuation_date"] < end):
+        raise ValueError("实发归档的结算日期不一致")
+    # Use the four recorded endpoint levels to replay the original sent predictions, including legacy issues.
+    # This binds the row set, classification, unchanged yields and hits to that exact receipt.
+    _issue_scores(item["rows"])
+    levels = {row["target_col"]: row["end_yield_pct"] for row in item["rows"]}
+    prices = pd.DataFrame([levels], index=[end])
+    gate = {k:item[k] for k in ("settlement_source", "settlement_source_sha256", "raw_curve_sha256") if k in item}
+    expected = _settlement(linked, prices, gate | {"valuation_date":item["observed_valuation_date"]})
+    if expected is None or expected["rows"] != item["rows"]:
+        raise ValueError("结算行与实发预测和终点收益率不一致")
+
+
+def _compare_settlement(old, item, linked):
+    if old != item:
+        # Independently observed identical closes may have different acquisition provenance.
+        # Retain the first immutable receipt only if it independently verifies to the same outcomes.
+        _check_settlement(old, linked)
+        if old["rows"] != item["rows"]:
+            raise ValueError("同一封实发的已结算原件发生冲突")
+
+
+def _keep_first(path, item, linked):
+    _compare_settlement(_store(path, item), item, linked)
 
 
 def merge_archive(blob, out_dir, *, full):
@@ -76,18 +114,51 @@ def merge_archive(blob, out_dir, *, full):
     for name, item in deliveries.items():
         check_entry(name, item)
     for name, item in settlements.items():
-        linked = deliveries[name]
-        unsigned = {k:v for k,v in item.items() if k != "settlement_sha256"}
-        if (item["snapshot_sha256"] != linked["snapshot_sha256"] or item["message_id"] != linked["message_id"]
-                or _hash(_encode(unsigned)) != item["settlement_sha256"]):
-            raise ValueError("历史结算与实发记录不一致")
+        _check_settlement(item, deliveries[name])
+        path = root/"settlements"/name
+        if path.is_file():
+            _compare_settlement(_read(path), item, deliveries[name])
     for name, item in deliveries.items():
         old = _store(root/"deliveries"/name, item)
         if old["acceptance"] != item["acceptance"] or old["snapshot"] != item["snapshot"]:
             raise ValueError("同一封实发归档发生冲突")
     for name, item in settlements.items():
-        if _store(root/"settlements"/name, item) != item:
-            raise ValueError("同一封实发的已结算原件发生冲突")
+        _keep_first(root/"settlements"/name, item, deliveries[name])
+
+
+def merge_close_archive(blob, out_dir):
+    """Import only settled H5 records whose original accepted emails are already in the journal."""
+    root = _journal(out_dir)
+    entries = {}
+    with ZipFile(BytesIO(blob)) as archive:
+        names = archive.namelist()
+        if names.count("summary.json") != 1:
+            raise ValueError("收盘归档缺少唯一的结算汇总")
+        summary = json.loads(archive.read("summary.json"))
+        for item in archive.infolist():
+            if item.is_dir() or not item.filename.startswith("settlements/"):
+                continue
+            match = RECORD.fullmatch(item.filename)
+            if not match or match[2] in entries:
+                raise ValueError("收盘归档结算路径无效或重复")
+            name = match[2]
+            path = root / "deliveries" / name
+            if not path.is_file():
+                raise ValueError("收盘归档缺少已受理的原始发件记录")
+            linked = _read(path)
+            check_entry(name, linked)
+            settlement = json.loads(archive.read(item))
+            _check_settlement(settlement, linked)
+            if settlement["observed_valuation_date"] > summary["valuation_date"]:
+                raise ValueError("收盘归档包含晚于本期估值日的结算")
+            existing = root / "settlements" / name
+            if existing.is_file():
+                _compare_settlement(_read(existing), settlement, linked)
+            entries[name] = (settlement, linked)
+    if len(entries) != summary["settled_deliveries"]:
+        raise ValueError("收盘归档的累计已到期封数与所附结算原件数不一致")
+    for name, (settlement, linked) in entries.items():
+        _keep_first(root/"settlements"/name, settlement, linked)
 
 
 def github_bytes(repo, resource):
@@ -106,7 +177,7 @@ def restore(repo, out_dir, day, request=github_bytes):
         artifacts = api(f"actions/artifacts?per_page=100&page={page}")["artifacts"]
         for artifact in artifacts:
             name = artifact["name"]
-            if artifact["created_at"] < FIRST_ACCEPTED or (name != FULL and not name.startswith(RECOVERY)):
+            if artifact["created_at"] < FIRST_ACCEPTED or (name not in (FULL, CLOSE) and not name.startswith(RECOVERY)):
                 continue
             origin = artifact.get("workflow_run") or {}
             if origin.get("head_branch") != "main" or origin.get("head_repository_id") != origin.get("repository_id"):
@@ -129,7 +200,10 @@ def restore(repo, out_dir, day, request=github_bytes):
         blob = request(repo,f"actions/artifacts/{artifact['id']}/zip")
         if artifact["digest"] != "sha256:" + _hash(blob):
             raise ValueError("GitHub工件下载摘要不符")
-        merge_archive(blob,out_dir,full=artifact is base)
+        if artifact["name"] == CLOSE:
+            merge_close_archive(blob, out_dir)
+        else:
+            merge_archive(blob,out_dir,full=artifact is base)
     joint = _journal(out_dir)/"deliveries"
     if _read(joint/FIRST_FILE)["snapshot"]["prepared_sha256"] != FIRST_PREPARED:
         raise ValueError("累计记录未包含首封真实双组日报")

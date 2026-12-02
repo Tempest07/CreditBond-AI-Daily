@@ -1,18 +1,21 @@
-"""Bind the two report groups to the same verified production inputs and edition."""
+"""Bind the requested forecast groups to the same verified input in each edition."""
 from pathlib import Path
 import json
 
 import numpy as np
 import pandas as pd
 
+from .forecast_groups import FORMULA_RESIDUAL, GROUP_NAMES
+from .model_editions import MULTI_MODEL_EDITION
+
 
 PROBABILITIES = ("看空", "看多", "震荡")
-GROUP_NAMES = {"baseline": "基线模型", "recent_fit": "近期拟合模型"}
 DATE_FIELDS = ("valuation_date", "signal_date", "evaluation_end_date")
 
 
 def attach_forecast_groups(reports: list[dict], features_csv: Path, *, root: Path) -> None:
     from .period_fit import build_period_fit
+    from .formula_residual import build_formula_residual
 
     members = []
     ensembles = []
@@ -70,3 +73,10 @@ def attach_forecast_groups(reports: list[dict], features_csv: Path, *, root: Pat
                     raise ValueError(f"{edition} 缺少近期拟合的成员输入凭据")
                 group["members"] = json.loads(audit.to_json(orient="records", double_precision=15))
             report.setdefault("forecast_groups", {})[key] = group
+    multi = next(r for r in reports if r["model_edition"]["key"] == MULTI_MODEL_EDITION)
+    formula = build_formula_residual(features_csv, root=root, signal_date=multi["signal_date"])
+    if (formula["features_sha256"] != multi["features_sha256"]
+            or formula["display_name"] != GROUP_NAMES[FORMULA_RESIDUAL]
+            or set(formula["tenors"]) != set(multi["forecast_groups"]["baseline"]["tenors"])):
+        raise ValueError("公式估计＋模型纠错的实读输入或期限与本期多模型版不符")
+    multi["forecast_groups"][FORMULA_RESIDUAL] = formula

@@ -5,14 +5,17 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from copy import deepcopy
 
 import pandas as pd
 
 ROOT=Path(__file__).absolute().parents[1]
 sys.path.insert(0,str(ROOT))
 from creditbond_ai.paired_delivery import (
-    GROUPS, TARGETS, EDITION_IDENTITIES, PREVIOUS_CLOSE_SPEC, confirm_delivery, matured_summary, prepare_delivery, recover_delivery,
+    TARGETS, EDITION_IDENTITIES, PREVIOUS_CLOSE_SPEC, _encode, _hash, confirm_delivery, mature_at_close,
+    matured_summary, prepare_delivery, recover_delivery,
 )
+from creditbond_ai.forecast_groups import FORMULA_RESIDUAL, groups_for_edition
 
 
 class SentComparisonTest(unittest.TestCase):
@@ -31,7 +34,7 @@ class SentComparisonTest(unittest.TestCase):
             directory=self.out/("reports_"+ed)
             directory.mkdir()
             groups={}
-            for name in GROUPS:
+            for name in groups_for_edition(ed):
                 recent=name=="recent_fit"
                 probs=({"看空":.6,"看多":.2,"震荡":.2} if recent else {"看空":.2,"看多":.3,"震荡":.5})
                 groups[name]={"tenors":{t:dict(target_col=c,theta_bp=5.,probabilities=probs,
@@ -58,7 +61,7 @@ class SentComparisonTest(unittest.TestCase):
         old.parent.mkdir()
         old.write_bytes(b"previous baseline history")
         snap=prepare_delivery(self.out,self.artifacts)
-        self.assertEqual(len(snap["predictions"]),16)
+        self.assertEqual(len(snap["predictions"]),20)
         self.assertEqual(snap,json.loads((self.processed/"paired_delivery_prepared.json").read_text(encoding="utf8")))
         self.assertEqual(matured_summary(self.out,"2026-11-17",self.csv)["settled_deliveries"],0)
         self.assertFalse((old.parent/"paired_h5").exists())
@@ -83,6 +86,9 @@ class SentComparisonTest(unittest.TestCase):
             self.assertEqual((s["recent_fit"]["class_n"],s["recent_fit"]["class_hits"]),(4,1))
             self.assertEqual((s["baseline"]["large_direction_hits"],s["baseline"]["large_n"]),(1,2))
             self.assertAlmostEqual(s["baseline"]["brier"],(.04+.49+.25 + 2*(.04+.09+.25)+.64+.09+.25)/4)
+        self.assertAlmostEqual(result["editions"]["multi_model"][FORMULA_RESIDUAL]["direction_accuracy"],1/3)
+        self.assertEqual(result["comparable_editions"],result["editions"])
+        self.assertNotIn(FORMULA_RESIDUAL,result["editions"]["single_model_multi_seed"])
         term=next(row for row in result["latest"][0]["rows"] if row["tenor"]=="3年")
         self.assertEqual((term["start_yield_pct"],term["actual_bp"]),(2.,-8.63))
         self.rows[-1][TARGETS["3年"]]=7.
@@ -91,6 +97,7 @@ class SentComparisonTest(unittest.TestCase):
         later=matured_summary(self.out,"2026-11-25",self.csv)
         self.assertEqual(later["editions"],result["editions"])
         self.assertEqual(later["latest"],[])
+        self.assertEqual(later["latest_issues"],result["latest_issues"])
         self.assertEqual(old.read_bytes(),b"previous baseline history")
 
     def test_duplicate_real_sends_keep_separate_message_ids_and_tie_rule(self):
@@ -107,6 +114,65 @@ class SentComparisonTest(unittest.TestCase):
         out=matured_summary(self.out,"2026-11-24",self.csv)
         self.assertEqual(out["settled_deliveries"],2)
         self.assertEqual(out["editions"]["multi_model"]["baseline"]["direction_n"],8)
+        self.assertEqual(len(out["latest_issues"]["multi_model"]),2)
+
+    def test_mixed_legacy_and_three_group_receipts_settle_at_exact_close(self):
+        new = prepare_delivery(self.out,self.artifacts)
+        old = deepcopy(new)
+        old["predictions"] = [r for r in old["predictions"] if r["group"] != FORMULA_RESIDUAL]
+        del old["prepared_sha256"]
+        old["prepared_sha256"] = _hash(_encode(old))
+        confirm_delivery(self.out, old, "legacy")
+        confirm_delivery(self.out, new, "triple")
+        def close(day, prices):
+            gate = dict(self.gate, valuation_date=day, settlement_source_sha256="a"*64)
+            del gate["features_sha256"]
+            frame = pd.DataFrame([prices], index=[pd.Timestamp(day)], columns=list(TARGETS.values()))
+            return mature_at_close(self.out, day, frame, gate)
+        before = close("2026-11-20", [3,3,3,3])
+        self.assertEqual((before["pending_deliveries"],before["settled_deliveries"]),(2,0))
+        got = close("2026-11-23", [2,2,2,2.1])
+        self.assertEqual((got["pending_deliveries"],got["settled_deliveries"]),(0,2))
+        multi = got["editions"]["multi_model"]
+        self.assertEqual([multi[g]["direction_n"] for g in groups_for_edition("multi_model")],[2,2,1])
+        self.assertEqual([multi[g]["direction_hits"] for g in groups_for_edition("multi_model")],[0,2,0])
+        comparable = got["comparable_editions"]["multi_model"]
+        self.assertEqual([comparable[g]["direction_n"] for g in groups_for_edition("multi_model")],[1,1,1])
+        self.assertEqual([comparable[g]["direction_accuracy"] for g in groups_for_edition("multi_model")],[0,1,0])
+        single = got["editions"]["single_model_multi_seed"]
+        self.assertEqual(single,got["comparable_editions"]["single_model_multi_seed"])
+        self.assertEqual(single["baseline"]["direction_n"],2)
+        records = got["latest_issues"]["multi_model"]
+        self.assertEqual([r["message_id"] for r in records],["legacy","triple"])
+        self.assertNotIn(FORMULA_RESIDUAL,records[0]["groups"])
+        self.assertEqual(got["latest"][0]["settlement_source_sha256"],"a"*64)
+        self.assertNotIn("features_sha256",got["latest"][0])
+        # A revised quote and the next morning must preserve the already-recorded endpoint and scores.
+        self.assertEqual(got,close("2026-11-23", [1,1,1,1]))
+        self.rows.append({"date":"2026-11-23",**dict.fromkeys(TARGETS.values(),1)})
+        self.set_market()
+        self.assertEqual(got,matured_summary(self.out,"2026-11-24",self.csv))
+
+    def test_all_ties_are_not_zero_percent(self):
+        snap=prepare_delivery(self.out,self.artifacts)
+        confirm_delivery(self.out,snap,"test")
+        self.rows.append({"date":"2026-11-23",**dict.fromkeys(TARGETS.values(),2)})
+        self.set_market()
+        score=matured_summary(self.out,"2026-11-24",self.csv)["editions"]["multi_model"][FORMULA_RESIDUAL]
+        self.assertEqual((score["direction_n"],score["direction_accuracy"],score["class_n"]),(0,None,4))
+
+    def test_new_send_requires_third_group_only_in_multi(self):
+        multi,single = (json.loads(a["json"].read_bytes()) for a in self.artifacts)
+        single["forecast_groups"][FORMULA_RESIDUAL] = multi["forecast_groups"][FORMULA_RESIDUAL]
+        self.artifacts[1]["json"].write_text(json.dumps(single),encoding="utf8")
+        with self.assertRaisesRegex(ValueError,"单模型多种子版"):
+            prepare_delivery(self.out,self.artifacts)
+        del single["forecast_groups"][FORMULA_RESIDUAL]
+        self.artifacts[1]["json"].write_text(json.dumps(single),encoding="utf8")
+        del multi["forecast_groups"][FORMULA_RESIDUAL]
+        self.artifacts[0]["json"].write_text(json.dumps(multi),encoding="utf8")
+        with self.assertRaisesRegex(ValueError,"公式估计"):
+            prepare_delivery(self.out,self.artifacts)
 
     def test_missing_exact_end_stays_pending_and_wrong_inputs_fail(self):
         with self.assertRaises(ValueError):

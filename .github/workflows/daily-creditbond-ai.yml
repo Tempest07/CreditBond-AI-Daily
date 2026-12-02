@@ -11,11 +11,17 @@ on:
         description: "Verification only: run without restoring production observation history"
         type: boolean
         default: false
+      settle_only:
+        description: "Check accepted forecasts against published fifth-session closing valuations only"
+        type: boolean
+        default: false
   schedule:
     # 07:56 Beijing every calendar day, including interbank weekend sessions.
     - cron: "56 23 * * *"
     # 14:15 Beijing catch-up when morning source data was unavailable.
     - cron: "15 6 * * *"
+    # 20:35 Beijing: settle confirmed forecasts against the published H5 close.
+    - cron: "35 12 * * *"
 
 concurrency:
   group: daily-creditbond-${{ github.ref }}-${{ inputs.verify_only && github.run_id || 'production' }}
@@ -23,6 +29,7 @@ concurrency:
 
 jobs:
   daily-report:
+    if: github.event.schedule != '35 12 * * *' && !inputs.settle_only
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
@@ -136,6 +143,13 @@ jobs:
         env:
           CREDITBOND_PERIOD_FIT_KEY_V1: ${{ secrets.CREDITBOND_PERIOD_FIT_KEY_V1 }}
         run: ./scripts/restore_period_fit.ps1
+
+      - name: Restore multi-model formula correction
+        if: steps.mode.outputs.build == 'true'
+        shell: pwsh
+        env:
+          CREDITBOND_FORMULA_RESIDUAL_KEY_V1: ${{ secrets.CREDITBOND_FORMULA_RESIDUAL_KEY_V1 }}
+        run: ./scripts/restore_period_fit.ps1 -Bundle ./models/formula_residual_2026.sealed -Destination ./models/formula_residual -KeyVariable CREDITBOND_FORMULA_RESIDUAL_KEY_V1
 
       - name: Install PyTorch for report generation
         if: steps.mode.outputs.build == 'true'
@@ -260,4 +274,43 @@ jobs:
         with:
           name: creditbond-macro-receipt-times
           path: data/dm_daily_master_curve_2020/processed/current_macro_capture.json
+          if-no-files-found: error
+
+  settle-at-close:
+    if: github.event.schedule == '35 12 * * *' || inputs.settle_only
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: read
+      actions: read
+    env:
+      PYTHONUTF8: "1"
+      PYTHONIOENCODING: "utf-8"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install closing valuation dependencies
+        shell: pwsh
+        run: |
+          python -m pip install --disable-pip-version-check "pandas>=2.1,<3" references/dm_api/dm_quant_api_client-0.2.3-py3-none-any.whl
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Recover accepted emails and previous H5 closes
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $day = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd')
+          python -m creditbond_ai.accepted_archives --out-dir data/dm_daily_master_curve_2020 --day $day
+      - name: Settle accepted forecasts from actual DM closing prices
+        shell: pwsh
+        env:
+          INNO_APP_KEY: ${{ secrets.INNO_APP_KEY }}
+          INNO_APP_SECRET: ${{ secrets.INNO_APP_SECRET }}
+        run: python -m creditbond_ai.closeout --out-dir data/dm_daily_master_curve_2020 --archive output/close_archive
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.verify_only && 'creditbond-h5-close-verification' || 'creditbond-h5-close' }}
+          path: output/close_archive/
           if-no-files-found: error
