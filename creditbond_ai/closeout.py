@@ -38,7 +38,7 @@ def collect(day, folder, *, fetch, clock):
                       start_date=day,end_date=day,timeout=60)
         observed = clock().astimezone(BEIJING)
         if (valuation_day(observed).isoformat() < day or len(frame) != len(terms)
-                or not frame.curve_ch_name.eq(name).all()
+                or not frame.curve_ch_name.str.normalize("NFKC").eq(name).all()
                 or not pd.to_numeric(frame.data_source).eq(int(source)).all()
                 or not pd.to_numeric(frame.curve_type).eq(int(kind)).all()
                 or not parse_dm_china_datetime(frame.valuation_date).dt.strftime("%Y-%m-%d").eq(day).all()):

@@ -56,7 +56,7 @@ class H5CloseoutTest(unittest.TestCase):
         self.queries.append((start_date,curve_name,terms))
         # DM sends valuationDate in milliseconds for these curves; the adapter normalizes field names.
         instant = int(local(start_date+"T00:00:00").timestamp()*1000)
-        return pd.DataFrame([{"data_source":18, "curve_ch_name":curve_name, "curve_term":str(t),
+        return pd.DataFrame([{"data_source":18, "curve_ch_name":curve_name.replace("+","＋"), "curve_term":str(t),
                               "curve_type":1, "valuation_date":instant, "yield":self.quotes[t]}
                              for t in terms])
 
@@ -109,7 +109,11 @@ class H5CloseoutTest(unittest.TestCase):
             if query["curve_name"].endswith("(AAA+)"):
                 frame["valuation_date"] = int(local("2026-11-20T00:00:00").timestamp()*1000)
             return frame
-        for fetch in (dropped,wrong_date):
+        def wrong_rating(**query):
+            frame = self.dm(**query)
+            frame["curve_ch_name"] = frame.curve_ch_name.str.replace("＋", "", regex=False)
+            return frame
+        for fetch in (dropped,wrong_date,wrong_rating):
             with self.subTest(fetch=fetch.__name__), self.assertRaises(ValueError):
                 self.close("2026-11-23T19:00:00", fetch)
             self.assertFalse((_journal(self.out)/"settlements").exists())
