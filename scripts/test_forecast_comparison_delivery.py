@@ -1,11 +1,13 @@
 """Verify the paired reader report through the delivery and archive entry points."""
 import argparse
+import base64
 from contextlib import redirect_stdout
 import copy
 from datetime import datetime
 import hashlib
 import io
 import json
+import re
 from pathlib import Path
 import sys
 import tempfile
@@ -16,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).absolute().parent))
 import publish_daily_site as site
 import send_daily_report_resend as mail
 from creditbond_ai.forecast_comparison_view import (
-    EDITION_IDENTITIES, START, TENORS, add_comparison_html, check_edition_html, checked_editions,
+    EDITION_IDENTITIES, TENORS, add_comparison_html, check_edition_html, checked_editions,
     comparison_markdown, comparison_section, comparison_text, tenor_comparison_tables,
 )
 from creditbond_ai.forecast_groups import COMMON_GROUPS, FORMULA_RESIDUAL, GROUP_NAMES, groups_for_edition
@@ -144,25 +146,141 @@ class PairedPresentation(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 mail.parse_recipients(invalid)
 
-    def test_reader_sees_all_architectures_and_four_tenors_in_text_and_html(self):
-        payload = mail.build_payload(self.args)
-        self.assertEqual(payload["html"].count(START), 1)
-        self.assertEqual((len(payload["attachments"]), payload["to"]), (2, ["reader@example.com"]))
-        for name, _detail in EDITION_IDENTITIES.values():
-            self.assertIn(name, payload["html"])
-            self.assertIn(name, payload["text"])
-        for key, name in GROUP_NAMES.items():
-            self.assertIn(name, payload["subject"])
-            for tenor in TENORS:
-                self.assertEqual(payload["text"].count(f"{tenor} {name} 收益率"), 1 if key == FORMULA_RESIDUAL else 2)
-        single_section = payload["html"].split("<h3>单模型多种子版</h3>", 1)[1].split("</section>", 1)[0]
-        self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], single_section)
-        self.assertIn("基线模型尚无到期记录", payload["html"])
-        self.assertIn("近期拟合模型 2/3", payload["text"])
-        self.assertIn("明显上行 20.0%，明显下行 30.0%，震荡 50.0%", payload["text"])
-        self.assertIn("AAA+中短期票据", payload["html"])
-        html = self.primary_paths[1].read_text(encoding="utf8")
-        self.assertEqual(add_comparison_html(html, self.primary), html)
+    def test_digest_replaces_web_body_without_changing_attachments(self):
+        html_file = self.primary_paths[1]
+        page_only = '<style data-tailwind-version="3.4.17">.layout{display:grid}</style>'
+        page_only += '<svg><title>WEB_ONLY_SENTINEL</title></svg>'
+        original = html_file.read_text(encoding="utf8")
+        html_file.write_text(original.replace("</body>", page_only + "</body>"), encoding="utf8")
+        for attach_html in (False, True):
+            with self.subTest(attach_html=attach_html):
+                self.args.attach_html = attach_html
+                payload = mail.build_payload(self.args)
+                self.assertEqual(payload["to"], ["reader@example.com"])
+                expected = self.args.pdf + ([html_file] if attach_html else [])
+                actual = [base64.b64decode(a["content"], validate=True) for a in payload["attachments"]]
+                self.assertEqual(actual, [p.read_bytes() for p in expected])
+                html, plain = payload["html"], payload["text"]
+                self.assertNotRegex(html.lower(), r"<style|<svg|var\(\s*--|data-tailwind-version|display\s*:\s*(?:inline-)?(?:flex|grid)")
+                self.assertNotRegex(plain, r"</?(?:html|table|td|span|style|svg)\b")
+                for body in (html, plain):
+                    self.assertNotIn("WEB_ONLY_SENTINEL", body)
+                    for name, _detail in EDITION_IDENTITIES.values():
+                        self.assertIn(name, body)
+                    for field in ("signal_date", "valuation_date", "evaluation_end_date"):
+                        self.assertIn(self.primary[field], body)
+                    self.assertIn("PDF", body)
+                    if attach_html:
+                        self.assertIn("HTML", body)
+                    else:
+                        self.assertNotRegex(body, r"随信.{0,15}HTML|HTML\s*附件")
+                self.assertIn("<table", html.lower())
+                for name in GROUP_NAMES.values():
+                    self.assertIn(name, payload["subject"])
+        self.assertEqual(add_comparison_html(original, self.primary), original)
+
+    def _digest_inputs(self):
+        snapshots = []
+        for key, report in self.reports.items():
+            tenors = []
+            for index, term in enumerate(TENORS):
+                # Opposite, active 3Y calls in the two editions; all other tenors observe.
+                bear = .61 if key == "multi_model" else .15
+                bull = .20 if key == "multi_model" else .65
+                if index:
+                    bear, bull = .40, .25
+                probs = {"看空": bear, "看多": bull, "震荡": 1 - bear - bull}
+                baseline = report["forecast_groups"]["baseline"]["tenors"][term]
+                baseline.update(probabilities=probs, direction="收益率上行" if bear > bull else "收益率下行")
+                tenors.append({"label": term, "available": True, "latest_yield": 1.2345 + index,
+                               "change_1d_bp": -1.1 - index, "change_5d_bp": 2.2 + index,
+                               "change_20d_bp": -3.3 - index,
+                               "ensemble_prediction": {"probabilities": probs, "is_active": index == 0}})
+            report["market_snapshot"] = {"tenors": tenors}
+            states = ("ACTION_STRONG", "IN_FLIGHT", "LOW_VOL_CARRY", "ABSTAIN_GUARD")
+            rows = [{"tenor": tenor, "state": state, "snr": 1.26 + i, "direction": -1,
+                     "flight": {"direction": -1, "day": 2}} for i, (tenor, state) in enumerate(zip(
+                         ("AAA3Y", "AAA5Y", "AAA10Y", "AAAp20Y"), states))]
+            report["selective_shadow"] = {"status": "ok", "market_state": "ACTION_STRONG",
+                                          "ncd_status": "verified", "rows": rows}
+            snapshots.append(report)
+        return snapshots
+
+    def test_digest_shows_four_tenors_strict_probabilities_and_shadow(self):
+        from email_digest import build_email_digest
+
+        editions = self._digest_inputs()
+        html, plain = build_email_digest(self.primary, editions)
+        from test_selective_signal_render import ReportDOM, words
+        dom = ReportDOM(html).root
+        for node in dom.iter():
+            style = node.get("style", "")
+            if re.search(r"(?:^|;)\s*color\s*:\s*#(?:b91c1c|147a53)\b", style, re.I):
+                self.assertRegex(words(node), r"^(?:看多|看空|偏多|偏空|[+-]\d+(?:\.\d+)?(?:\s*bp)?)$")
+
+        table_rows = {}
+        for row in dom.iter("tr"):
+            cells = [cell for cell in row if cell.tag in ("td", "th")]
+            if len(cells) == 5:
+                table_rows[words(cells[0])] = [words(cell) for cell in cells]
+        for index, (tenor, state) in enumerate(zip(TENORS, ("强信号", "在途", "票息", "观望"))):
+            term = tenor.replace("年", "Y")
+            cells, = [cells for label, cells in table_rows.items() if label.startswith(term)]
+            self.assertIn(f"{1.2345 + index:.4f}%", cells[1])
+            for value in (f"{-1.1 - index:.1f}", f"+{2.2 + index:.1f}", f"{-3.3 - index:.1f}"):
+                self.assertIn(value, cells[2])
+            self.assertIn(state, cells[4])
+            self.assertIn(f"{1.26 + index:.2f}", cells[4])
+            if not index:
+                self.assertRegex(cells[3], r"61(?:\.0)?%")
+                self.assertRegex(cells[3], r"65(?:\.0)?%")
+            else:
+                self.assertRegex(cells[3], r"40(?:\.0)?%")
+            for value in (term, f"{1.2345 + index:.4f}%", state, f"{1.26 + index:.2f}"):
+                self.assertIn(value, plain)
+        for body in (html, plain):
+            for label in ("存单", "已核验", "SNR", "看多", "看空", "AAA+"):
+                self.assertIn(label, body)
+            self.assertNotRegex(body, r"(?i)\b(?:none|nan)\b")
+        self.assertRegex(plain, r"多模型版[^\n]{0,60}看空")
+        self.assertRegex(plain, r"单模型多种子版[^\n]{0,60}看多")
+
+    def test_digest_respects_stored_strict_decisions(self):
+        from email_digest import build_email_digest
+
+        editions = self._digest_inputs()
+        for report in editions:
+            for term in report["market_snapshot"]["tenors"]:
+                term["ensemble_prediction"]["is_active"] = False
+        _, plain = build_email_digest(self.primary, editions)
+        # Even an apparently qualifying 65% is inactive in the frozen signal ledger.
+        self.assertRegex(plain, r"单模型多种子版[^\n]{0,60}(?:观望|未激活|无有效方向|无激活)")
+        for report in editions:
+            for term in report["market_snapshot"]["tenors"]:
+                del term["ensemble_prediction"]["is_active"]
+        _, plain = build_email_digest(self.primary, editions)
+        self.assertRegex(plain, r"待核|待补|缺失|未提供|暂无")
+
+    def test_digest_distinguishes_ncd_fallback_from_unavailable_shadow(self):
+        from email_digest import build_email_digest
+
+        editions = self._digest_inputs()
+        for report in editions:
+            report["selective_shadow"]["ncd_status"] = "missing_fallback"
+            del report["market_snapshot"]["tenors"][0]["latest_yield"]
+            report["market_snapshot"]["tenors"][1]["change_1d_bp"] = None
+        html, plain = build_email_digest(self.primary, editions)
+        for body in (html, plain):
+            self.assertRegex(body, r"缺失|放行")
+            self.assertNotIn("已核验", body)
+            self.assertNotIn("1.2345%", body)
+            self.assertNotRegex(body, r"(?i)\b(?:none|nan)\b")
+        for report in editions:
+            report["selective_shadow"] = {"status": "error"}
+        html, plain = build_email_digest(self.primary, editions)
+        for body in (html, plain):
+            self.assertRegex(body, r"待补|未提供|未核验|未取得|缺失|不可用|异常|未就绪|暂无")
+            self.assertNotIn("已核验", body)
 
     def test_missing_group_term_architecture_or_wrong_window_stops(self):
         bad = copy.deepcopy(self.primary)

@@ -6,14 +6,12 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
-import re
 import sys
 import tempfile
 import urllib.error
 import urllib.request
 from email import policy
 from email.utils import parseaddr
-from html.parser import HTMLParser
 from pathlib import Path
 from uuid import uuid4
 
@@ -22,29 +20,16 @@ from daily_report_utils import ROOT, load_report, report_date, resolve_path
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from creditbond_ai.forecast_comparison_view import (
-    START, END, add_editions_html, check_edition_html, checked_editions, comparison_text, edition_key,
+    check_edition_html, checked_editions, edition_key,
 )
 from creditbond_ai.forecast_groups import FORMULA_RESIDUAL, GROUP_NAMES
+from email_digest import build_email_digest
 
 
 RESEND_ENDPOINT = "https://api.resend.com/emails"
 DEFAULT_JSON = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.json"
 DEFAULT_HTML = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.html"
 DAILY_REPORT_FROM = "Daily_Report@tempest07.com"
-
-
-class TextExtractor(HTMLParser):
-    def __init__(self) -> None:
-        super().__init__()
-        self.parts: list[str] = []
-
-    def handle_data(self, data: str) -> None:
-        text = data.strip()
-        if text:
-            self.parts.append(text)
-
-    def text(self) -> str:
-        return "\n".join(self.parts)
 
 
 def configure_console_encoding() -> None:
@@ -55,14 +40,14 @@ def configure_console_encoding() -> None:
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Send the full HTML credit-bond daily report through Resend.")
+    parser = argparse.ArgumentParser(description="Send the credit-bond email digest and validated reports through Resend.")
     parser.add_argument("--to", default=os.environ.get("RESEND_TO", ""))
     parser.add_argument("--from-email", default=os.environ.get("RESEND_FROM", ""))
     parser.add_argument("--subject", default="")
     parser.add_argument("--json-report", default=DEFAULT_JSON)
     parser.add_argument("--edition-json", action="append", default=[], help="Accepted report JSON for each edition.")
     parser.add_argument("--receipt-out", help="Atomically store the provider's successful acceptance receipt.")
-    parser.add_argument("--report", default=DEFAULT_HTML, help="Full HTML report used as the email body.")
+    parser.add_argument("--report", default=DEFAULT_HTML, help="Full HTML report used for edition validation and optional attachment.")
     parser.add_argument("--pdf", action="append", default=[], help="PDF report to attach; repeat for multiple files.")
     parser.add_argument("--attach-html", action="store_true", help="Attach the full HTML report as a file as well.")
     parser.add_argument("--api-key-env", default="RESEND_API_KEY")
@@ -75,28 +60,6 @@ def _attachment(path: Path, data: bytes) -> dict:
         "filename": path.name,
         "content": base64.b64encode(data).decode("ascii"),
     }
-
-
-def _inject_email_css(html: str) -> str:
-    css = """
-  <style id="creditbond-ai-email-overrides">
-    body { margin: 0 !important; }
-    table { border-collapse: collapse; }
-    img, svg { max-width: 100%; }
-    .wrap { width: min(1080px, calc(100% - 24px)) !important; }
-  </style>
-"""
-    if "</head>" in html:
-        return html.replace("</head>", f"{css}</head>", 1)
-    return f"<!doctype html><html><head><meta charset=\"utf-8\">{css}</head><body>{html}</body></html>"
-
-
-def _plain_text_from_html(html: str) -> str:
-    no_style = re.sub(r"<(script|style)\b[^>]*>.*?</\1>", "", html, flags=re.IGNORECASE | re.DOTALL)
-    parser = TextExtractor()
-    parser.feed(no_style)
-    lines = [line.strip() for line in parser.text().splitlines() if line.strip()]
-    return "\n".join(lines[:120])
 
 
 def _canonical_sender_address(from_email: str) -> str:
@@ -166,19 +129,15 @@ def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | 
                 accepted_artifacts.append({"key": edition_key(edition_reports[p]), "json": p, "html": html_file,
                                            "pdf": pdf_by_hash[accepted["pdf"]], "sha256": accepted})
     date_text = report_date(report)
-    report_html = snapshot[report_path].decode("utf-8")
     subject = args.subject or f"信用债AI日报 {date_text}"
     if reports:
-        report_html = add_editions_html(report_html, reports)
-        body_context = report_html.split(START, 1)[0] + report_html.split(END, 1)[1]
-        plain_text = comparison_text(reports) + "\n\n" + _plain_text_from_html(body_context)
         if "基线模型" not in subject or "近期拟合模型" not in subject:
             subject += "｜基线模型与近期拟合模型"
         if GROUP_NAMES[FORMULA_RESIDUAL] not in subject:
             subject += "｜多模型版另含" + GROUP_NAMES[FORMULA_RESIDUAL]
-    else:
-        plain_text = _plain_text_from_html(report_html)
-    report_html = _inject_email_css(report_html)
+    report_html, plain_text = build_email_digest(
+        report, reports, has_html_attachment=args.attach_html, pdf_count=len(pdf_paths),
+    )
     attachments = [_attachment(p, snapshot[p]) for p in pdf_paths]
     if args.attach_html:
         attachments.append(_attachment(report_path, snapshot[report_path]))
