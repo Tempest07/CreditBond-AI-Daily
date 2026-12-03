@@ -7,3 +7,5 @@ torch>=2.1
 requests>=2.31
 gmssl>=3.2
 reportlab>=4.0
+pypdf>=5,<7
+cryptography>=42

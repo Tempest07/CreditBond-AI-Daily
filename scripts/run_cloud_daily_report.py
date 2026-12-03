@@ -245,6 +245,9 @@ def main() -> int:
         return 0
 
     data_end = previous_interbank_trading_day(today)
+    recipient = os.environ.get("RESEND_TO", "").strip()
+    if not (args.skip_email or args.dry_run_email) and not recipient:
+        raise ValueError("正式发件需要非空 RESEND_TO。")
     production_manifest, editions = load_production_models(args.production_models)
     if production_manifest.get("feature_spec_version") != PREVIOUS_CLOSE_VERSION:
         raise ValueError("所选模型清单未配置前一交易日收盘推理协议。")
@@ -265,6 +268,7 @@ def main() -> int:
             "-m",
             "creditbond_ai.cli",
             "daily-dm-update",
+            "--no-selective-shadow",
             "--config",
             "configs/dm_master_indicators.csv",
             "--out-dir",
@@ -346,13 +350,19 @@ def main() -> int:
         raise RuntimeError("发件门禁与两版实际推理使用的输入文件不一致。")
     (out_dir/"processed/previous_close_live_gate.json").write_text(
         json.dumps(live_gate,ensure_ascii=False,indent=2),encoding="utf8")
-    from creditbond_ai.daily import write_daily_html, write_daily_markdown
+    from creditbond_ai.daily import _run_gated_selective_shadow, write_daily_html, write_daily_markdown
     from creditbond_ai.daily_groups import attach_forecast_groups
     from creditbond_ai.paired_delivery import matured_summary
 
     attach_forecast_groups(reports, canonical_path, root=ROOT)
     history = matured_summary(out_dir, today.isoformat(), canonical_path, live_gate=live_gate)
+    # Both editions share the same market input. Lock the sidecar only after the paired checks.
+    if os.environ.get("CREDITBOND_SHADOW_STATE_READY") == "0":
+        shadow = {"status": "error", "reason": "旁路私有种子或历史账本未恢复。"}
+    else:
+        shadow = _run_gated_selective_shadow(reports[0], out_dir, fetch_ncd=not args.skip_fetch, gate=live_gate)
     for item, report in zip(artifacts, reports, strict=True):
+        report["selective_shadow"] = shadow
         report["forecast_comparison_history"] = history["editions"][item["key"]]
         report["forecast_comparison_comparable_history"] = history["comparable_editions"][item["key"]]
         report["forecast_comparison_latest_issues"] = history["latest_issues"][item["key"]]
@@ -397,8 +407,6 @@ def main() -> int:
         email_cmd = [
             sys.executable,
             "scripts/send_daily_report_resend.py",
-            "--to",
-            os.environ.get("RESEND_TO") or "yuweiqian@cib.com.cn",
             "--json-report",
             str(primary["json"]),
             "--report",

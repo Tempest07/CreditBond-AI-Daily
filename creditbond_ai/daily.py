@@ -7,6 +7,7 @@ import shutil
 import hashlib
 import tempfile
 from collections import Counter
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
@@ -30,7 +31,7 @@ from .dm_api import (
 from .daily_reflection import update_daily_reflection_journal, protocol_ledger_path
 from .model_governance import update_model_governance
 from .model_editions import edition_identity
-from .observation_ledger import ledger_is_empty, record_observations
+from .observation_ledger import ledger_is_empty, pending_observations, record_observations
 from .predict import predict_latest
 
 
@@ -131,12 +132,24 @@ def _existing_max_data_date(path: Path) -> str | None:
     return parsed.max().date().isoformat()
 
 
+def _write_csv_atomically(frame: pd.DataFrame, path: Path) -> None:
+    with tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False) as temp:
+        temp_path = Path(temp.name)
+    try:
+        frame.to_csv(temp_path, index=False, encoding="utf-8-sig")
+        temp_path.replace(path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+
 def _merge_and_save_raw(
     existing_path: Path,
     new_data: pd.DataFrame,
     alias: str | None = None,
     replace_existing: bool = False,
 ) -> int:
+    if replace_existing and new_data.empty:
+        raise ValueError(f"全量刷新收到空响应，无法更新原始数据：{existing_path.name}")
     frames = []
     observed_at = pd.Timestamp.now(tz="Asia/Shanghai").tz_localize(None).strftime("%Y-%m-%d %H:%M:%S")
     if existing_path.exists() and not replace_existing:
@@ -157,8 +170,6 @@ def _merge_and_save_raw(
         frame["_merge_source_order"] = 1
         frames.append(frame)
     if not frames:
-        if replace_existing and existing_path.exists():
-            existing_path.unlink()
         return 0
     combined = pd.concat(frames, ignore_index=True, sort=False)
     combined = _canonical_dm_columns(combined)
@@ -175,7 +186,7 @@ def _merge_and_save_raw(
         combined = combined.sort_values(subset + ["_merge_source_order"]).drop_duplicates(subset=subset, keep="last")
     combined = combined.drop(columns=[c for c in ["_data_date_parsed", "_merge_source_order"] if c in combined.columns])
     existing_path.parent.mkdir(parents=True, exist_ok=True)
-    combined.to_csv(existing_path, index=False, encoding="utf-8-sig")
+    _write_csv_atomically(combined, existing_path)
     return int(len(combined))
 
 
@@ -247,6 +258,18 @@ def fetch_dm_raw_incremental(
                 )
         else:
             bootstrap_batch = True
+
+    def save_fetched(output_file: Path, data: pd.DataFrame, alias: str, source: str) -> int:
+        transaction = nullcontext()
+        if observation_ledger_path:
+            transaction = pending_observations(
+                _canonical_dm_columns(data), observation_ledger_path, source_kind=source,
+                observed_at=pd.Timestamp.now(tz="Asia/Shanghai").strftime("%Y-%m-%d %H:%M:%S"),
+                observation_state="bootstrap_assumed" if bootstrap_batch else "prospective",
+            )
+        with transaction:
+            return _merge_and_save_raw(output_file, data, alias=alias, replace_existing=not incremental)
+
     rows = []
     curve_rows = []
     for _, row in config.iterrows():
@@ -289,15 +312,7 @@ def fetch_dm_raw_incremental(
             base_url=base_url,
             timeout=timeout,
         )
-        if observation_ledger_path:
-            record_observations(
-                _canonical_dm_columns(data.copy()),
-                observation_ledger_path,
-                source_kind="edb",
-                observed_at=pd.Timestamp.now(tz="Asia/Shanghai").tz_localize(None).strftime("%Y-%m-%d %H:%M:%S"),
-                observation_state="bootstrap_assumed" if bootstrap_batch else "prospective",
-            )
-        total_rows = _merge_and_save_raw(output_file, data, alias=alias, replace_existing=not incremental)
+        total_rows = save_fetched(output_file, data, alias, "edb")
         rows.append(
             {
                 "indicator_id": indicator_id,
@@ -341,20 +356,7 @@ def fetch_dm_raw_incremental(
                         curve_term=item["curve_term"],
                         frequency=item["frequency"],
                     )
-                    if observation_ledger_path:
-                        record_observations(
-                            _canonical_dm_columns(raw_like.copy()),
-                            observation_ledger_path,
-                            source_kind="curve_func",
-                            observed_at=pd.Timestamp.now(tz="Asia/Shanghai").tz_localize(None).strftime("%Y-%m-%d %H:%M:%S"),
-                            observation_state="bootstrap_assumed" if bootstrap_batch else "prospective",
-                        )
-                    total_rows = _merge_and_save_raw(
-                        item["output_file"],
-                        raw_like,
-                        alias=item["alias"],
-                        replace_existing=not incremental,
-                    )
+                    total_rows = save_fetched(item["output_file"], raw_like, item["alias"], "curve_func")
                     rows.append(
                         {
                             "indicator_id": item["indicator_id"],
@@ -836,6 +838,8 @@ def _signal_summary(report: dict) -> dict:
         strict_active_count = sum(1 for item in tenor_items if item["is_active"])
         display_active_count = len(display_bearish) + len(display_bullish)
         strong_count = sum(1 for item in tenor_items if item["display_strength"] == "强信号")
+        display_rule = (f"方向概率达到 {DAILY_DISPLAY_TILT_THRESHOLD * 100:g}% 显示倾向，"
+                        f"达到 {DAILY_DISPLAY_STRONG_THRESHOLD * 100:g}% 显示强信号")
 
         if display_bearish and display_bullish:
             direction = "期限分化"
@@ -866,7 +870,7 @@ def _signal_summary(report: dict) -> dict:
                 title = "综合震荡，期限方向分化"
             else:
                 title = "综合震荡，方向信号偏弱"
-            plain = "四个期限综合看，40/60展示口径下方向信号不足，当前更适合作为震荡或观望处理。"
+            plain = f"四个期限的方向信号均偏弱，当前更适合作为震荡或观望处理。{display_rule}。"
 
         display_parts = []
         if display_bearish:
@@ -874,9 +878,11 @@ def _signal_summary(report: dict) -> dict:
         if display_bullish:
             display_parts.append(f"{_term_list(display_bullish)}震荡偏多")
         if display_parts:
-            plain += " 40/60展示口径下，" + "，".join(display_parts) + "。"
+            plain += f" {display_rule}。本期" + "，".join(display_parts) + "。"
         if strict_active_count < display_active_count:
-            plain += " 其中部分倾向信号未通过更严格的45%与震荡优势过滤，因此仍应区分“偏向”和“强信号”。"
+            plain += (f" 部分期限未达到严格信号门槛。方向概率须至少达到 "
+                      f"{DAILY_SIGNAL_PROB_THRESHOLD * 100:g}%，且比震荡概率高出至少 "
+                      f"{DAILY_SIGNAL_MARGIN_VS_RANGE * 100:g} 个百分点。")
 
         top_prob = max(avg.values()) if avg else 0.0
         if direction == "期限分化":
@@ -2790,6 +2796,7 @@ def write_daily_html(report: dict, path: str | Path) -> None:
 
 def write_daily_markdown(report: dict, path: str | Path) -> None:
     from .daily_reflection import h5_review_lines, previous_close_window_text
+    from .institutional_daily_report import selective_shadow_section
 
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -2867,7 +2874,7 @@ def write_daily_markdown(report: dict, path: str | Path) -> None:
 
 {chr(10).join(pred_lines)}
 
-## {review_heading}
+{selective_shadow_section(report, markdown=True)}## {review_heading}
 
 {chr(10).join(reflection_lines)}
 
@@ -2918,6 +2925,7 @@ def run_daily_dm_update(
     governance_horizons: tuple[int, ...] = (1, 5, 20),
     release_ledger_path: str | Path | None = "configs/dm_checkpoint_release_ledger.csv",
     signal_date: str | None = None,
+    selective_shadow: bool = True,
 ) -> dict:
     config = load_dm_indicator_config(config_path)
     previous_close = (signal_date is not None or Path(config_path).name=="dm_master_indicators.csv" or
@@ -3106,8 +3114,37 @@ def run_daily_dm_update(
             "retrain_decision": {},
         }
     )
+    if previous_close and selective_shadow:
+        report["selective_shadow"] = _run_gated_selective_shadow(
+            report, Path(out_dir), fetch_ncd=not skip_fetch, base_url=base_url, timeout=timeout,
+        )
     with paths.json_report_path.open("w", encoding="utf-8") as fh:
         json.dump(report, fh, ensure_ascii=False, indent=2)
     write_daily_markdown(report, paths.markdown_report_path)
     write_daily_html(report, paths.html_report_path)
     return report
+
+
+def _run_gated_selective_shadow(report, out_dir, *, fetch_ncd, base_url=None, timeout=30, gate=None):
+    """Bind the sidecar to the exact member receipts and the standalone or paired live gate."""
+    predictions = report.get("predictions") or []
+    if not predictions or not all(p.get("ok") for p in predictions):
+        return {"status": "not_run", "reason": "主模型尚无完整预测，旁路未登记本期信号。"}
+    try:
+        from .previous_close_gate import validate_live_window
+        from .selective_signal import run_selective_shadow, shadow_report_view
+
+        if gate is None:
+            gate = validate_live_window(report["features_path"], report["raw_dir"],
+                                        report["availability_ledger_path"], report["valuation_date"])
+        if not (gate["passed"] and gate["observation_store_compared"]
+                and gate["features_sha256"] == report["features_sha256"]):
+            raise ValueError("前收盘门禁与主模型实际输入不一致")
+        if any(p["result"].get("features_sha256") != gate["features_sha256"]
+               or not p["result"].get("scaled_window_sha256") for p in predictions):
+            raise ValueError("模型成员缺少与本期标准输入一致的推理回执")
+        private = run_selective_shadow(report, out_dir, gate=gate, fetch_ncd=fetch_ncd,
+                                       base_url=base_url, timeout=timeout)
+        return shadow_report_view(private)
+    except Exception as exc:
+        return {"status": "error", "error_type": type(exc).__name__, "reason": str(exc)}

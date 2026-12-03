@@ -3,7 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 import pandas as pd
@@ -101,8 +102,25 @@ def record_observations(
     *,
     verified_earlier_receipt: bool = False,
 ) -> int:
+    with pending_observations(frame, path, source_kind, observed_at, observation_state,
+                              verified_earlier_receipt=verified_earlier_receipt) as count:
+        return count
+
+
+@contextmanager
+def pending_observations(
+    frame: pd.DataFrame,
+    path: str | Path,
+    source_kind: str,
+    observed_at: str,
+    observation_state: str,
+    *,
+    verified_earlier_receipt: bool = False,
+) -> Iterator[int]:
+    """Commit versions after the caller has successfully replaced the raw CSV."""
     if frame.empty:
-        return 0
+        yield 0
+        return
     if verified_earlier_receipt and (source_kind != "edb" or observation_state != "prospective"):
         raise ValueError("只有已核验的EDB实收记录可以补充首见时间。")
     rows: list[tuple] = []
@@ -133,7 +151,8 @@ def record_observations(
             )
         )
     if not rows:
-        return 0
+        yield 0
+        return
     # Ordinary re-fetches keep the first observation. An independently
     # authenticated receipt can also establish an earlier prospective clock.
     on_conflict = "last_seen_time=MAX(observation_versions.last_seen_time, excluded.last_seen_time)"
@@ -158,7 +177,7 @@ def record_observations(
             DO UPDATE SET """ + on_conflict,
             rows,
         )
-    return len(rows)
+        yield len(rows)
 
 
 def load_observation_versions(path: str | Path) -> pd.DataFrame:

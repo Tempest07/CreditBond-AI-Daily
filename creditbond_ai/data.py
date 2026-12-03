@@ -45,6 +45,7 @@ class WindowedDataset:
     target_col: str
     horizon: int
     window: int
+    training_label_clock: str | None = None
 
 
 def read_csv_auto(path: str | Path) -> pd.DataFrame:
@@ -444,6 +445,38 @@ def make_windows(
     )
 
 
+def _verified_training_input(data_path: str | Path, state: str | Path) -> pd.DataFrame:
+    """Compare the requested training period to an independent rebuild from DM raw closes."""
+    from .interbank_calendar import interbank_session_offset
+    from .previous_close import PREVIOUS_CLOSE_VERSION, build_previous_close_table
+
+    state = Path(state)
+    processed = state / "processed"
+    audit = json.loads((processed / "dm_features_canonical_audit.json").read_text(encoding="utf-8-sig"))
+    if audit["feature_spec_version"] != PREVIOUS_CLOSE_VERSION:
+        raise ValueError("DM 状态缺少前收盘训练输入凭据。")
+    last = pd.Timestamp(audit["valuation_date"]).date()
+    first = interbank_session_offset(last, 1 - int(audit["curve_rows"]))
+    cutoff = pd.Timestamp(audit["observed_by_bj"])
+    if cutoff.tzinfo is None:
+        cutoff = cutoff.tz_localize("Asia/Shanghai")
+    config = pd.read_csv(Path(__file__).absolute().parents[1] / "configs/dm_master_indicators.csv")
+    ledger = pd.read_csv(processed / "dm_availability_ledger.csv", float_precision="round_trip", low_memory=False)
+    rebuilt, _ = build_previous_close_table(state / "raw", config, ledger, first.isoformat(), last.isoformat(),
+                                            observed_by=cutoff)
+    submitted = pd.read_csv(data_path, encoding="utf-8-sig", float_precision="round_trip")
+    if submitted.empty or list(submitted.columns) != list(rebuilt.columns):
+        raise ValueError("训练输入缺少完整前收盘字段。")
+    expected = rebuilt.loc[rebuilt["date"].between(submitted["date"].iloc[0], submitted["date"].iloc[-1])].reset_index(drop=True)
+    if not submitted["date"].equals(expected["date"]):
+        raise ValueError("训练估值日与独立重建的连续开市日不符。")
+    values = submitted.drop(columns="date").to_numpy(dtype=float)
+    if not np.isfinite(values).all() or not np.allclose(values, expected.drop(columns="date"), rtol=0, atol=1e-10):
+        raise ValueError("训练数值与 DM 日终原值重建结果不符。")
+    submitted["date"] = pd.to_datetime(submitted["date"])
+    return submitted
+
+
 def build_windowed_dataset(
     data_path: str | Path,
     target_col: str,
@@ -458,9 +491,13 @@ def build_windowed_dataset(
     feature_cols: list[str] | None = None,
     exclude_target_feature: bool = False,
     derive_features: bool = False,
+    *,
+    dm_state: str | Path | None = None,
 ) -> WindowedDataset:
-    raw = load_wide_dataset(data_path)
-    raw = raw.replace([np.inf, -np.inf], np.nan).ffill().dropna(how="any")
+    if dm_state is None:
+        raw = load_wide_dataset(data_path).replace([np.inf, -np.inf], np.nan).ffill().dropna(how="any")
+    else:
+        raw = _verified_training_input(data_path, dm_state)
     if derive_features:
         raw = add_derived_features(raw)
     labeled_preview, _ = add_labels(
@@ -471,6 +508,13 @@ def build_windowed_dataset(
         theta_value=theta_value,
     )
 
+    if dm_state is not None and not (train_end or val_end):
+        window_dates = labeled_preview["date"].iloc[window - 1:]
+        train_slots, val_slots, _ = split_masks(window_dates, train_ratio=train_ratio, val_ratio=val_ratio)
+        if not train_slots.any() or not val_slots.any():
+            raise ValueError("Insufficient verified windows for training and validation.")
+        train_end = window_dates[train_slots].iloc[-1].strftime("%Y-%m-%d")
+        val_end = window_dates[val_slots].iloc[-1].strftime("%Y-%m-%d")
     if train_end or val_end:
         if not train_end or not val_end:
             raise ValueError("train_end and val_end must be provided together.")
@@ -533,6 +577,16 @@ def build_windowed_dataset(
     if min(int(train_mask.sum()), int(val_mask.sum()), int(test_mask.sum())) == 0:
         raise ValueError("Train/validation/test split produced an empty split.")
 
+    clock = None
+    if dm_state is not None:
+        from .previous_close import PREVIOUS_CLOSE_VERSION
+        from .predict import validate_previous_close_checkpoint
+
+        clock = PREVIOUS_CLOSE_VERSION
+        validate_previous_close_checkpoint({
+            "feature_spec_version": clock, "feature_cols": features, "target_col": target_col,
+            "model_config": {"input_size": len(features)}, "window": window, "horizon": horizon,
+        })
     return WindowedDataset(
         X_train=X_all[train_mask],
         y_train=y_all[train_mask],
@@ -552,6 +606,7 @@ def build_windowed_dataset(
         target_col=target_col,
         horizon=horizon,
         window=window,
+        training_label_clock=clock,
     )
 
 

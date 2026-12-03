@@ -87,6 +87,7 @@ class PairedPresentation(unittest.TestCase):
             self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], table)
 
     def setUp(self):
+        self.enterContext(patch.dict(mail.os.environ, {"RESEND_TO": "configured@example.test"}))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -118,6 +119,30 @@ class PairedPresentation(unittest.TestCase):
             pdf=[v[2] for v in self.files.values()], from_email="sender@example.com", to="reader@example.com",
             subject="", dry_run=True, attach_html=False, receipt_out=self.root / "provider.json", api_key_env="MOCK_RESEND",
         )
+
+    @patch("send_daily_report_resend.urllib.request.urlopen")
+    def test_recipient_secret_produces_one_request_for_all_readers(self, transport):
+        setting = "reader2@example.test, reader1@example.test\r\n\nreader2@example.test"
+        with patch.dict(mail.os.environ, {"RESEND_TO": setting}), patch.object(sys, "argv", ["sender"]):
+            self.args.to = mail.parse_args().to
+        payload = mail.build_payload(self.args)
+        response = transport.return_value.__enter__.return_value
+        response.status = 200
+        response.read.return_value = b'{"id":"simulated"}'
+        self.assertTrue(mail.send_with_resend("test-key", payload)["ok"])
+        transport.assert_called_once()
+        body = json.loads(transport.call_args.args[0].data)
+        self.assertEqual(body["to"], ["reader1@example.test", "reader2@example.test"])
+        self.assertEqual(len(body["attachments"]), 2)
+        self.assertNotIn("reader1@example.test", json.dumps(mail.safe_payload(payload)))
+
+    def test_recipient_list_validation_and_limit(self):
+        addresses = [f"reader{i}@example.test" for i in range(50)]
+        self.assertEqual(len(mail.parse_recipients(",".join(addresses))), 50)
+        for invalid in ("alice@example.test,missing-domain", "alice@example.test\nBcc: bob@example.test",
+                        ",".join(addresses + ["extra@example.test"])):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                mail.parse_recipients(invalid)
 
     def test_reader_sees_all_architectures_and_four_tenors_in_text_and_html(self):
         payload = mail.build_payload(self.args)
@@ -200,11 +225,18 @@ class PairedPresentation(unittest.TestCase):
         clock.now.return_value = datetime.fromisoformat("2026-12-01T08:00:00+08:00")
         self.args.dry_run = False
         self.assertEqual(len(mail.build_payload(self.args)["attachments"]), 2)
-        other_pdf = self.args.pdf[1]
-        self.args.pdf[1] = self.args.pdf[0]
+        first, second = self.args.pdf
+        for invalid in ([], [first], [first, first], [first, second, first]):
+            self.args.pdf = invalid
+            with self.subTest(pdfs=invalid), self.assertRaises(ValueError):
+                mail.build_payload(self.args)
+        self.args.pdf = [second, first]
+        self.assertEqual(len(mail.build_payload(self.args)["attachments"]), 2)
+        original = second.read_bytes()
+        second.write_bytes(original + b"changed")
         with self.assertRaises(ValueError):
             mail.build_payload(self.args)
-        self.args.pdf[1] = other_pdf
+        second.write_bytes(original)
         self.args.edition_json[0].write_text(self.args.edition_json[0].read_text(encoding="utf8") + " ", encoding="utf8")
         with self.assertRaises(ValueError):
             mail.build_payload(self.args)
