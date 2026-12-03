@@ -17,6 +17,8 @@ from .data import load_scaler
 from .model import build_model
 
 
+DEFAULT_DURATION_BY_TENOR = {"3": 2.8, "5": 4.5, "10": 7.5, "20": 12.0}
+
 LABEL_TO_SIGNAL = {
     0: -1,
     1: 1,
@@ -75,8 +77,12 @@ def _load_checkpoint(model_dir: Path) -> dict[str, Any]:
 
 
 def _infer_tenor(target_col: str) -> str:
-    match = re.search(r"(\d+)\s*年", target_col)
+    match = re.search(r"(?<![\d.])(\d+)\s*(?:年|y(?![a-z]))", target_col, re.IGNORECASE)
     return match.group(1) if match else ""
+
+
+def default_duration_for_target(target_col: str) -> float:
+    return DEFAULT_DURATION_BY_TENOR.get(_infer_tenor(target_col), 3.0)
 
 
 def _infer_duration(target_col: str, checkpoint: dict[str, Any], duration_map: dict[str, float]) -> float:

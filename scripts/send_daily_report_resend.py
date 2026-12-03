@@ -55,7 +55,7 @@ def configure_console_encoding() -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Send the full HTML credit-bond daily report through Resend.")
-    parser.add_argument("--to", default=os.environ.get("RESEND_TO") or "yuweiqian@cib.com.cn")
+    parser.add_argument("--to", default=os.environ.get("RESEND_TO", ""))
     parser.add_argument("--from-email", default=os.environ.get("RESEND_FROM", ""))
     parser.add_argument("--subject", default="")
     parser.add_argument("--json-report", default=DEFAULT_JSON)
@@ -107,6 +107,9 @@ def _canonical_sender_address(from_email: str) -> str:
 
 
 def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | None = None) -> dict:
+    recipient = args.to.strip()
+    if not args.dry_run and not (os.environ.get("RESEND_TO", "").strip() and recipient):
+        raise ValueError("正式发件需要非空 RESEND_TO 和收件地址。")
     report_path = resolve_path(args.report)
     json_path = resolve_path(args.json_report)
     if not report_path.exists():
@@ -164,7 +167,7 @@ def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | 
 
     return {
         "from": _canonical_sender_address(args.from_email),
-        "to": [args.to],
+        "to": [recipient] if recipient else [],
         "subject": subject,
         "text": plain_text,
         "html": report_html,

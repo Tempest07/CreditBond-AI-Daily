@@ -79,3 +79,19 @@ python scripts\send_daily_report_resend.py --dry-run --json-report data\dm_daily
 ## 运行口径
 
 自动任务的起点为发报日前一个银行间交易日日终。发报日算第1天，第5个开市日日终验收。比如11月17日的日报，起点是16日日终，终点是23日日终。两个定时检查共用同日送达记录。手动运行默认仅验证并生成报告；对已送达日手动执行正式流程只刷新网站。
+
+正式发送要求仓库 Actions Secret `RESEND_TO` 含有非空收件地址。`--skip-email` 可用于本地双版演练。
+
+### 精选旁路的冷启动与账本
+
+两版共用一个旁路。云端在两版模型、标准输入和当期收盘门禁全部通过后计算一次，再把相同决策写入两版日报。完整输入快照在私有账本中，公开报告只展示状态、阈值、方向和统计。
+
+| Actions Secret | 用途 |
+|---|---|
+| `CREDITBOND_SHADOW_CURVES_1`、`CREDITBOND_SHADOW_CURVES_2`、`CREDITBOND_SHADOW_CURVES_3` | 按序拼接八列曲线预热种子的标准 Base64 字符串，解码为 `curves_8.csv.gz` |
+| `CREDITBOND_SHADOW_NCD` | 经逐批收件回执核验的 `ncd_aaa_1y.csv.gz`，标准 Base64 |
+| `CREDITBOND_SHADOW_KEY` | 单独生成的 32 字节随机密钥，标准 Base64，用于 AES-256-GCM 账本交接 |
+
+首个 runner 把两份种子解到临时私有目录，逐项校验模块内固定的 SHA-256。本地可用 `CREDITBOND_SELECTIVE_SEED_DIR` 指向同一只读目录，也可放在 `{out_dir}/selective_shadow/seed/`。国债、信用收益率的预热只补标准表以前的日期。当日存单使用既有 DM 鉴权查询数据源 18、AAA 存单曲线、1 年、曲线类型 1，真实收件后入账。缺少当日原值时报告显示纯曲线放行。
+
+实盘 SQLite 位于 `selective_shadow/ledger/`，存单镜像位于 `selective_shadow/raw_sidecar/`。工作流在默认分支为每次正式任务保留唯一的加密检查点，包括已登记信号但后续发件失败的情形。下一次从同仓库、同工作流、默认分支的最新检查点恢复。远端保留期为 90 日，每个新检查点都含完整前瞻历史。需长期停运时请先归档最近的密文，密钥轮换须同步迁移账本。恢复或验签失败只影响旁路。回放和验证任务均不上传旁路检查点。

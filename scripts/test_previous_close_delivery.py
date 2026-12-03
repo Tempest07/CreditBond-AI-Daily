@@ -1,6 +1,7 @@
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -8,10 +9,41 @@ import unittest
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).absolute().parent))
+import run_cloud_daily_report as cloud
+import send_daily_report_resend as sender
 from send_daily_report_resend import send_with_resend, validate_issued_artifacts
 
 
 class PreviousCloseDelivery(unittest.TestCase):
+    def test_missing_recipient_blocks_live_cloud_and_explicit_sender_before_io(self):
+        for blank in (None, "", "  "):
+            with self.subTest(value=blank), patch.dict(os.environ):
+                os.environ.pop("RESEND_TO", None)
+                if blank is not None:
+                    os.environ["RESEND_TO"] = blank
+                with (patch.object(sys, "argv", ["sender", "--to", "explicit@example.test"]),
+                      patch.object(sender, "send_with_resend") as transport,
+                      self.assertRaisesRegex(ValueError, "RESEND_TO")):
+                    sender.main()
+                transport.assert_not_called()
+                with (patch.object(sys, "argv", ["cloud", "--today", "2026-11-30"]),
+                      patch.object(cloud, "run") as run, self.assertRaisesRegex(ValueError, "RESEND_TO")):
+                    cloud.main()
+                run.assert_not_called()
+
+    def test_recipient_selection_and_offline_modes(self):
+        with patch.dict(os.environ, {"RESEND_TO": "configured@example.test"}):
+            with patch.object(sys, "argv", ["sender"]):
+                self.assertEqual(sender.parse_args().to, "configured@example.test")
+            with patch.object(sys, "argv", ["sender", "--to", "explicit@example.test"]):
+                self.assertEqual(sender.parse_args().to, "explicit@example.test")
+        with patch.dict(os.environ, {"RESEND_TO": ""}):
+            for flag in ("--skip-email", "--dry-run-email"):
+                with (self.subTest(flag=flag), patch.object(sys, "argv", ["cloud", "--today", "2026-11-30", flag]),
+                      patch.object(cloud, "load_production_models", side_effect=FileNotFoundError("fixture manifest")),
+                      self.assertRaisesRegex(FileNotFoundError, "fixture manifest")):
+                    cloud.main()
+
     @patch("send_daily_report_resend.urllib.request.urlopen")
     def test_retry_reuses_same_key_after_regenerating_report(self, transport):
         response = transport.return_value.__enter__.return_value

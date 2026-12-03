@@ -42,7 +42,7 @@ from .no_data_experiments import (
     run_rolling_validation,
     run_strategy_sweep,
 )
-from .position_backtest import PositionBacktestConfig, parse_duration_map, run_position_backtest
+from .position_backtest import DEFAULT_DURATION_BY_TENOR, PositionBacktestConfig, parse_duration_map, run_position_backtest
 from .predict import predict_latest
 from .training import TrainConfig, train_model
 
@@ -52,6 +52,7 @@ MODEL_CHOICES = ["lstm", "lstm_attention", "gru", "tcn", "transformer"]
 
 def add_experiment_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--data", required=True)
+    parser.add_argument("--dm-state", help="Verify training rows against this DM state's raw closes and release ledger.")
     parser.add_argument("--target-col", required=True)
     parser.add_argument("--horizon", type=int, default=5)
     parser.add_argument("--window", type=int, default=60)
@@ -75,7 +76,7 @@ def add_experiment_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--kernel-size", type=int, default=3)
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     parser.add_argument("--no-class-weight", action="store_true")
-    parser.add_argument("--duration", type=float, default=3.0)
+    parser.add_argument("--duration", type=float, help="Override the target tenor's default backtest duration.")
     parser.add_argument("--yield-unit", choices=["percent", "bp"], default="percent")
     parser.add_argument("--seed", type=int, default=42)
 
@@ -94,6 +95,7 @@ def build_dataset_from_args(args: argparse.Namespace):
         train_ratio=args.train_ratio,
         val_ratio=args.val_ratio,
         feature_cols=feature_cols,
+        dm_state=getattr(args, "dm_state", None),
         exclude_target_feature=args.exclude_target_feature,
         derive_features=args.derive_features,
     )
@@ -275,6 +277,7 @@ def write_auto_research_report(
 
 
 def build_parser() -> argparse.ArgumentParser:
+    default_duration_map = ",".join(f"{tenor}={duration}" for tenor, duration in DEFAULT_DURATION_BY_TENOR.items())
     parser = argparse.ArgumentParser(
         prog="creditbond-ai",
         description="Local PyTorch toolkit for credit-bond trend prediction.",
@@ -483,6 +486,7 @@ def build_parser() -> argparse.ArgumentParser:
     daily.add_argument("--no-signal-reflection", action="store_true", help="关闭每日信号留痕和次日复盘。")
     daily.add_argument("--reflection-neutral-bp", type=float, default=1.0, help="次日收益率变化绝对值不超过该 bp 时按震荡评价。")
     daily.add_argument("--no-model-governance", action="store_true", help="关闭多周期复盘、漂移监控和重训建议。")
+    daily.add_argument("--no-selective-shadow", action="store_true", help="跳过当次精选旁路登记。")
     daily.add_argument("--governance-horizons", default="1,5,20", help="多周期复盘交易日列表，例如 1,5,20。")
 
     position_bt = sub.add_parser("position-backtest", help="Backtest a simple tenor-level position rule from saved model test predictions.")
@@ -493,7 +497,7 @@ def build_parser() -> argparse.ArgumentParser:
     position_bt.add_argument("--step", type=float, default=0.05)
     position_bt.add_argument("--transaction-cost-bp", type=float, default=0.0)
     position_bt.add_argument("--annual-days", type=int, default=252)
-    position_bt.add_argument("--duration-map", default="3=2.8,5=4.5,10=7.5,20=12.0")
+    position_bt.add_argument("--duration-map", default=default_duration_map)
     position_bt.add_argument("--signal-scope", choices=["test", "all"], default="test")
     position_bt.add_argument("--no-carry", action="store_true")
 
@@ -508,7 +512,7 @@ def build_parser() -> argparse.ArgumentParser:
     strategy_sweep.add_argument("--initial-position", type=float, default=0.5)
     strategy_sweep.add_argument("--transaction-cost-bp", type=float, default=0.0)
     strategy_sweep.add_argument("--annual-days", type=int, default=252)
-    strategy_sweep.add_argument("--duration-map", default="3=2.8,5=4.5,10=7.5,20=12.0")
+    strategy_sweep.add_argument("--duration-map", default=default_duration_map)
     strategy_sweep.add_argument("--no-carry", action="store_true")
     strategy_sweep.add_argument("--no-ensembles", action="store_true")
 
@@ -537,7 +541,7 @@ def build_parser() -> argparse.ArgumentParser:
     label_sweep.add_argument("--kernel-size", type=int, default=3)
     label_sweep.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     label_sweep.add_argument("--no-class-weight", action="store_true")
-    label_sweep.add_argument("--duration-map", default="3=2.8,5=4.5,10=7.5,20=12.0")
+    label_sweep.add_argument("--duration-map", default=default_duration_map)
     label_sweep.add_argument("--yield-unit", choices=["percent", "bp"], default="percent")
     label_sweep.add_argument("--seed", type=int, default=42)
 
@@ -567,7 +571,7 @@ def build_parser() -> argparse.ArgumentParser:
     rolling.add_argument("--kernel-size", type=int, default=3)
     rolling.add_argument("--device", choices=["auto", "cpu", "cuda"], default="auto")
     rolling.add_argument("--no-class-weight", action="store_true")
-    rolling.add_argument("--duration-map", default="3=2.8,5=4.5,10=7.5,20=12.0")
+    rolling.add_argument("--duration-map", default=default_duration_map)
     rolling.add_argument("--yield-unit", choices=["percent", "bp"], default="percent")
     rolling.add_argument("--seed", type=int, default=42)
     return parser
@@ -970,6 +974,7 @@ def main(argv: list[str] | None = None) -> int:
             signal_reflection=not args.no_signal_reflection,
             reflection_neutral_bp=args.reflection_neutral_bp,
             model_governance=not args.no_model_governance,
+            selective_shadow=not args.no_selective_shadow,
             governance_horizons=tuple(parse_int_list(args.governance_horizons, [1, 5, 20])),
             release_ledger_path=args.release_ledger,
         )

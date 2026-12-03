@@ -191,6 +191,30 @@ def iter_month_chunks(start_date: str, end_date: str):
         current = chunk_end + timedelta(days=1)
 
 
+def _distinct_observations(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    """Keep every distinct supplier row, including revisions within one response."""
+    out = pd.concat(frames, ignore_index=True, sort=False)
+    try:
+        out = out.drop_duplicates(ignore_index=True)
+    except TypeError:
+        # Optional supplier fields can contain JSON objects or arrays. Compare
+        # those fields structurally while keeping the original columns intact.
+        def comparable(value):
+            if isinstance(value, (dict, list)):
+                return ("json", json.dumps(value, sort_keys=True, ensure_ascii=False))
+            return value
+
+        keys = out.apply(lambda column: column.map(comparable))
+        out = out.loc[~keys.duplicated()].reset_index(drop=True)
+    release = out.get("publish_time", out.get("publishTime"))
+    if release is not None:
+        # The daily raw snapshot keeps the last row for each date. Put the latest
+        # dated release last, independent of the supplier's order in the batch.
+        out = out.sort_values(release.name, key=parse_dm_china_datetime, kind="stable",
+                              na_position="first", ignore_index=True)
+    return out
+
+
 def fetch_edb_indicator_data(
     indicator_id: str,
     start_date: str,
@@ -217,10 +241,9 @@ def fetch_edb_indicator_data(
         frames.append(pd.DataFrame(records))
     if not frames:
         return pd.DataFrame()
-    out = pd.concat(frames, ignore_index=True)
-    if "data_date" in out.columns:
-        out = out.drop_duplicates(subset=["indicator_id", "data_date"], keep="last")
-        out = out.sort_values(["indicator_id", "data_date"]).reset_index(drop=True)
+    out = _distinct_observations(frames)
+    if {"indicator_id", "data_date"}.issubset(out.columns):
+        out = out.sort_values(["indicator_id", "data_date"], kind="stable", ignore_index=True)
     return out
 
 
@@ -271,14 +294,13 @@ def fetch_bond_yield_curve_data(
             frames.append(pd.DataFrame(records))
     if not frames:
         return pd.DataFrame()
-    out = pd.concat(frames, ignore_index=True, sort=False)
+    out = _distinct_observations(frames)
     out = out.rename(columns=_canonical_curve_column_map(out.columns))
     if "valuation_date" in out.columns and "curve_term" in out.columns:
         out["_valuation_date_parsed"] = parse_dm_china_datetime(out["valuation_date"])
         out["_curve_term_num"] = pd.to_numeric(out["curve_term"], errors="coerce")
         out = (
-            out.sort_values(["_valuation_date_parsed", "_curve_term_num"])
-            .drop_duplicates(subset=["_valuation_date_parsed", "_curve_term_num", "curve_ch_name"], keep="last")
+            out.sort_values(["_valuation_date_parsed", "_curve_term_num"], kind="stable")
             .drop(columns=["_valuation_date_parsed", "_curve_term_num"])
             .reset_index(drop=True)
         )
@@ -325,6 +347,14 @@ def curve_data_to_edb_like_raw(
     if df.empty:
         return pd.DataFrame()
     valuation = parse_dm_china_datetime(df["valuation_date"]).dt.normalize()
+    publish_time = (valuation + pd.to_timedelta(publish_lag_days, unit="D")).dt.strftime("%Y-%m-%d")
+    release = df.get("publish_time", df.get("publishTime"))
+    if release is not None:
+        supplied = release.notna() & release.astype(str).str.strip().ne("")
+        parsed = parse_dm_china_datetime(release)
+        if (supplied & parsed.isna()).any():
+            raise ValueError("收益率曲线函数返回无法解析的发布时间。")
+        publish_time = parsed.dt.strftime("%Y-%m-%d %H:%M:%S").where(supplied, publish_time)
     curve_name = df["curve_ch_name"] if "curve_ch_name" in df.columns else ""
     out = pd.DataFrame(
         {
@@ -333,7 +363,7 @@ def curve_data_to_edb_like_raw(
             "data_date": valuation.dt.strftime("%Y-%m-%d"),
             "data_value": pd.to_numeric(df["yield"], errors="coerce"),
             "basic_indicator_unit": "%",
-            "publish_time": (valuation + pd.to_timedelta(publish_lag_days, unit="D")).dt.strftime("%Y-%m-%d"),
+            "publish_time": publish_time,
             "data_source": "DM_BOND_YIELD_CURVE_FUNC",
             "statistical_frequency": frequency or "日",
             "curve_ch_name": df["curve_ch_name"] if "curve_ch_name" in df.columns else "",

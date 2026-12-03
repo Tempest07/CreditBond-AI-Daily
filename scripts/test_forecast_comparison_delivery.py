@@ -87,6 +87,7 @@ class PairedPresentation(unittest.TestCase):
             self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], table)
 
     def setUp(self):
+        self.enterContext(patch.dict(mail.os.environ, {"RESEND_TO": "configured@example.test"}))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
@@ -200,11 +201,18 @@ class PairedPresentation(unittest.TestCase):
         clock.now.return_value = datetime.fromisoformat("2026-12-01T08:00:00+08:00")
         self.args.dry_run = False
         self.assertEqual(len(mail.build_payload(self.args)["attachments"]), 2)
-        other_pdf = self.args.pdf[1]
-        self.args.pdf[1] = self.args.pdf[0]
+        first, second = self.args.pdf
+        for invalid in ([], [first], [first, first], [first, second, first]):
+            self.args.pdf = invalid
+            with self.subTest(pdfs=invalid), self.assertRaises(ValueError):
+                mail.build_payload(self.args)
+        self.args.pdf = [second, first]
+        self.assertEqual(len(mail.build_payload(self.args)["attachments"]), 2)
+        original = second.read_bytes()
+        second.write_bytes(original + b"changed")
         with self.assertRaises(ValueError):
             mail.build_payload(self.args)
-        self.args.pdf[1] = other_pdf
+        second.write_bytes(original)
         self.args.edition_json[0].write_text(self.args.edition_json[0].read_text(encoding="utf8") + " ", encoding="utf8")
         with self.assertRaises(ValueError):
             mail.build_payload(self.args)

@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader, TensorDataset
 from .data import WindowedDataset, save_scaler
 from .labels import LABEL_NAMES, LABEL_NAMES_CN, label_to_signal
 from .model import ModelConfig, build_model, model_config_dict
+from .position_backtest import default_duration_for_target
 
 
 @dataclass
@@ -25,8 +26,11 @@ class TrainConfig:
     patience: int = 8
     device: str = "auto"
     class_weight: bool = True
-    duration: float = 3.0
+    duration: float | None = None
     yield_unit: str = "percent"
+
+    def duration_for_target(self, target_col: str) -> float:
+        return self.duration if self.duration is not None else default_duration_for_target(target_col)
 
 
 def choose_device(requested: str = "auto") -> torch.device:
@@ -162,7 +166,7 @@ def save_assets(
     checkpoint = {
         "state_dict": model.state_dict(),
         "model_config": model_config_dict(model_config),
-        "train_config": asdict(train_config),
+        "train_config": {**asdict(train_config), "duration": train_config.duration_for_target(dataset.target_col)},
         "feature_cols": dataset.feature_cols,
         "target_col": dataset.target_col,
         "horizon": dataset.horizon,
@@ -172,6 +176,9 @@ def save_assets(
         "label_names_cn": LABEL_NAMES_CN,
         "best_val_macro_f1": best_f1,
     }
+    if dataset.training_label_clock:
+        checkpoint["training_label_clock"] = dataset.training_label_clock
+        checkpoint["feature_spec_version"] = dataset.training_label_clock
     torch.save(checkpoint, out_dir / "model.pt")
     save_scaler(dataset.scaler, out_dir / "scaler.joblib")
     pd.DataFrame(history).to_csv(out_dir / "training_history.csv", index=False, encoding="utf-8-sig")
@@ -200,7 +207,7 @@ def evaluate_and_save(
     backtest = backtest_directional_proxy(
         future_changes=dataset.changes_test,
         pred=pred,
-        duration=train_config.duration,
+        duration=train_config.duration_for_target(dataset.target_col),
         yield_unit=train_config.yield_unit,
     )
 

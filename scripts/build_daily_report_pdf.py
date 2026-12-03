@@ -9,9 +9,13 @@ import subprocess
 import sys
 import tempfile
 import time
+from datetime import date
+from html.parser import HTMLParser
 from pathlib import Path
+from unicodedata import normalize
 
 from daily_report_utils import ROOT, report_date, resolve_path
+
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -37,14 +41,20 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def read_report_date(json_report: Path) -> str:
+def _read_report(json_report: Path) -> dict:
     if not json_report.exists():
-        return "latest"
+        return {}
+    report = json.loads(json_report.read_text(encoding="utf-8"))
+    if not isinstance(report, dict):
+        raise ValueError("日报 JSON 应为单个报告对象")
+    return report
+
+
+def read_report_date(json_report: Path) -> str:
     try:
-        report = json.loads(json_report.read_text(encoding="utf-8"))
+        return report_date(_read_report(json_report)) or "latest"
     except json.JSONDecodeError:
         return "latest"
-    return report_date(report) or "latest"
 
 
 def find_browser() -> Path | None:
@@ -68,8 +78,49 @@ def find_browser() -> Path | None:
     return None
 
 
-def make_print_html(source_html: Path, target_html: Path) -> None:
-    html = source_html.read_text(encoding="utf-8")
+class _ReportLayoutParser(HTMLParser):
+    """Recognize the report's own layout declaration in its HTML head."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.in_head = False
+        self.inert_depth = 0
+        self.layout = "legacy"
+        self.signal_date = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag == "head":
+            self.in_head = True
+        elif tag in {"template", "noscript"}:
+            self.inert_depth += 1
+        elif tag == "meta" and self.in_head and not self.inert_depth:
+            values = dict(attrs)
+            content = values.get("content") or ""
+            if values.get("name") == "creditbond-report-layout" and content in {"one-page", "two-page"}:
+                if self.layout not in {"legacy", content}:
+                    raise ValueError("HTML 含互相冲突的日报版式声明")
+                self.layout = content
+            elif values.get("name") == "creditbond-signal-date":
+                if self.signal_date and self.signal_date != content:
+                    raise ValueError("HTML 含互相冲突的发报日期")
+                self.signal_date = content
+
+    def handle_endtag(self, tag):
+        if tag == "head":
+            self.in_head = False
+        elif tag in {"template", "noscript"} and self.inert_depth:
+            self.inert_depth -= 1
+
+
+def _prepare_print_html(source_html: Path, target_html: Path) -> _ReportLayoutParser:
+    source = source_html.read_bytes()
+    html = source.decode("utf-8")
+    layout = _ReportLayoutParser()
+    layout.feed(html)
+    layout.close()
+    if layout.layout != "legacy":
+        target_html.write_bytes(source)
+        return layout
     print_css = """
   <style id="creditbond-ai-pdf-print">
     @page { size: A4; margin: 8mm; }
@@ -134,20 +185,86 @@ def make_print_html(source_html: Path, target_html: Path) -> None:
     else:
         html = f"<!doctype html><html><head>{print_css}</head><body>{html}</body></html>"
     target_html.write_text(html, encoding="utf-8")
+    return layout
 
 
-def render_pdf_with_browser(html_report: Path, out_path: Path) -> Path:
+def make_print_html(source_html: Path, target_html: Path) -> bool:
+    """Prepare browser input and return whether its own CSS requires one page."""
+    return _prepare_print_html(source_html, target_html).layout == "one-page"
+
+
+def _extract_pdf_pages(path: Path) -> list[str]:
+    """Read the rendered pages in PDF order; fail closed without a text extractor."""
+    try:
+        from pypdf import PdfReader
+        return [page.extract_text() or "" for page in PdfReader(path).pages]
+    except Exception as exc:
+        # A Poppler installation also works on hosts without the Python PDF package.
+        fallback = shutil.which("pdftotext")
+        if not fallback:
+            raise RuntimeError("无法提取 PDF 正文，请检查文件并安装 pypdf 或 pdftotext") from exc
+    result = subprocess.run(
+        [fallback, "-enc", "UTF-8", str(path), "-"], capture_output=True, timeout=30, check=False
+    )
+    if result.returncode:
+        raise RuntimeError(f"pdftotext 无法读取 PDF 正文，退出码 {result.returncode}")
+    pages = result.stdout.decode("utf-8").split("\f")
+    if pages and not pages[-1].strip():
+        pages.pop()  # Poppler ends the last page, including a blank one, with FF.
+    return pages
+
+
+def _validate_two_page_pdf(path: Path, signal_date: str, group_names: tuple[str, ...] = ()) -> None:
+    pages = ["".join(normalize("NFKC", page).split()) for page in _extract_pdf_pages(path)]
+    if len(pages) != 2:
+        raise RuntimeError(f"PDF 分页验收失败，模板要求恰好 2 页，实得 {len(pages)} 页")
+    expected_headings = (("严格方向信号门槛",), ("驱动拆解", "曲线形态", "信号复盘", "模型治理"))
+    browser_error = re.compile(
+        r"(?:chrome|edge)-error://|ERR_[A-Z_]+|about:blank|file:///|"
+        r"thissitecan.tbereached|yourfilecouldn.tbeaccessed|"
+        r"无法访问此(?:网站|页面|文件)|无法访问您的文件|找不到文件", re.I
+    )
+    for index, (page, headings) in enumerate(zip(pages, expected_headings), 1):
+        if browser_error.search(page):
+            raise RuntimeError(f"PDF 第 {index} 页含浏览器错误页文字")
+        if not all(heading in page for heading in headings):
+            raise RuntimeError(f"PDF 第 {index} 页缺少日报正文或章节")
+        # A page composed only of titles, running headers and footers is not a report.
+        if not re.search(r"[+-]?\d+(?:\.\d+)?(?:%|bp)", page, re.I):
+            raise RuntimeError(f"PDF 第 {index} 页缺少量化数据正文")
+    issued = re.search(r"(?<!原)发报(?:日期|日)?[:：]?(\d{4}-\d{2}-\d{2})(?!\d)", pages[0])
+    if not issued or issued.group(1) != signal_date:
+        raise RuntimeError(f"PDF 正文发报日与预期 {signal_date} 不符")
+    for tenor in (3, 5, 10, 20):
+        if not re.search(rf"(?<!\d){tenor}(?:年|Y)", pages[0], re.I):
+            raise RuntimeError(f"PDF 第一页缺少 {tenor} 年期限正文")
+    for name in group_names:
+        label = re.escape(normalize("NFKC", name))
+        if len(re.findall(label + r"收益率(?:上行|下行)", pages[0])) != 4:
+            raise RuntimeError(f"PDF 四期限卡片缺少实发模型组：{name}")
+
+
+def render_pdf_with_browser(html_report: Path, out_path: Path, *, expected_signal_date: str | None = None,
+                            group_names: tuple[str, ...] = ()) -> Path:
     browser = find_browser()
     if browser is None:
         raise RuntimeError("找不到 Chrome 或 Edge，无法把完整 HTML 日报渲染为 PDF。")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="creditbond_ai_pdf_") as tmp:
         tmp_dir = Path(tmp)
         print_html = tmp_dir / "daily_report_print.html"
         profile_dir = tmp_dir / "browser_profile"
-        make_print_html(html_report, print_html)
+        candidate = tmp_dir / "browser_output.pdf"
+        layout = _prepare_print_html(html_report, print_html)
+        if layout.layout == "two-page":
+            try:
+                if date.fromisoformat(layout.signal_date).isoformat() != layout.signal_date:
+                    raise ValueError
+            except ValueError as exc:
+                raise RuntimeError("双页 HTML 缺少有效的 ISO 发报日 creditbond-signal-date") from exc
+            if expected_signal_date is not None and layout.signal_date != expected_signal_date:
+                raise RuntimeError(f"HTML 发报日 {layout.signal_date} 与 JSON 发报日 {expected_signal_date} 不符")
         cmd = [
             str(browser),
             "--headless=new",
@@ -158,7 +275,7 @@ def render_pdf_with_browser(html_report: Path, out_path: Path) -> Path:
             f"--user-data-dir={profile_dir}",
             "--no-pdf-header-footer",
             "--print-to-pdf-no-header",
-            f"--print-to-pdf={out_path}",
+            f"--print-to-pdf={candidate}",
             print_html.as_uri(),
         ]
         result = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, timeout=120)
@@ -171,18 +288,36 @@ def render_pdf_with_browser(html_report: Path, out_path: Path) -> Path:
         previous_size = -1
         stable_checks = 0
         while time.monotonic() < deadline:
-            if out_path.exists():
-                size = out_path.stat().st_size
-                has_pdf_header = size >= 5 and out_path.read_bytes()[:5] == b"%PDF-"
+            if candidate.exists():
+                size = candidate.stat().st_size
+                with candidate.open("rb") as stream:
+                    has_pdf_header = stream.read(5) == b"%PDF-"
                 stable_checks = stable_checks + 1 if size == previous_size else 0
                 if size >= 10_000 and has_pdf_header and stable_checks >= 2:
                     break
                 previous_size = size
             time.sleep(0.25)
-    payload = out_path.read_bytes() if out_path.exists() else b""
-    page_count = len(re.findall(rb"/Type\s*/Page\b", payload))
-    if len(payload) < 10_000 or payload[:5] != b"%PDF-" or page_count < 2:
-        raise RuntimeError(f"PDF 未正常生成或文件过小：{out_path}")
+        payload = candidate.read_bytes() if candidate.exists() else b""
+        if len(payload) < 10_000 or payload[:5] != b"%PDF-":
+            raise RuntimeError(f"PDF 未正常生成或文件过小：{out_path}")
+        if layout.layout == "two-page":
+            _validate_two_page_pdf(candidate, layout.signal_date, group_names)
+        else:
+            page_count = len(re.findall(rb"/Type\s*/Page\b", payload))
+            one_page = layout.layout == "one-page"
+            if (one_page and page_count != 1) or (not one_page and page_count < 2):
+                expected = "恰好 1 页" if one_page else "至少 2 页"
+                raise RuntimeError(f"PDF 分页验收失败，模板要求{expected}，实得 {page_count} 页：{out_path}")
+
+    # Stage on the destination filesystem so only fully verified bytes replace an old report.
+    stream = tempfile.NamedTemporaryFile(dir=out_path.parent, suffix=".tmp", delete=False)
+    staged = Path(stream.name)
+    try:
+        with stream:
+            stream.write(payload)
+        staged.replace(out_path)
+    finally:
+        staged.unlink(missing_ok=True)
     return out_path
 
 
@@ -193,13 +328,13 @@ def main() -> int:
     json_report = resolve_path(args.json_report)
     if not html_report.exists():
         raise FileNotFoundError(f"找不到 HTML 日报：{html_report}")
-    if json_report.exists():
-        report = json.loads(json_report.read_text(encoding="utf-8"))
-        if "forecast_groups" in report:
-            check_edition_html(html_report.read_text(encoding="utf-8"), report)
-    date_text = read_report_date(json_report)
+    report = _read_report(json_report)
+    if "forecast_groups" in report:
+        check_edition_html(html_report.read_text(encoding="utf-8"), report)
+    date_text = report_date(report) or "latest"
     out = resolve_path(args.out) if args.out else ROOT / "output" / "daily_reports" / f"creditbond_ai_daily_{date_text}.pdf"
-    path = render_pdf_with_browser(html_report, out)
+    groups = tuple(group["display_name"] for group in report.get("forecast_groups", {}).values())
+    path = render_pdf_with_browser(html_report, out, expected_signal_date=report.get("signal_date"), group_names=groups)
     print(path)
     return 0
 

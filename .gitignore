@@ -24,6 +24,7 @@ reports/
 # Large/generated daily data. The cloud job will rebuild these.
 data/dm_daily_master_curve_2020/raw/
 data/dm_daily_master_curve_2020/processed/
+selective_shadow/
 data/dm_daily_master_smoke/
 data/backtests/
 data/experiments/
