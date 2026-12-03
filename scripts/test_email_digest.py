@@ -140,9 +140,26 @@ class MultiModelEmailDigest(unittest.TestCase):
         for text in (markup, plain):
             self.assertIn("缺失，按纯曲线放行", text)
             self.assertIn("五日窗口缺 1 个收盘值", text)
-            self.assertIn("胜率待首笔结算", text)
+            self.assertIn("0 笔（待首笔结算）", text)
         shadow["statistics"].clear()
         self.assertIn("累计结算待核", build_email_digest(report, [report])[1])
+
+    def test_shadow_badges_dividers_and_meter_spacing(self):
+        report = sample()
+        rows = report["selective_shadow"]["rows"]
+        rows[2].update(state="ABSTAIN_GUARD", reasons=["四期限方向分化"], snr_pct=None)
+        html, plain = build_email_digest(report, [report])
+        dom = ReportDOM(html).root
+        detail = dom.find(".//table[@aria-label='精选低频旁路明细']/tbody")
+        self.assertEqual([row.findtext("td/span") for row in detail][-2:], ["分歧观望", "高波观望"])
+        self.assertIn("分歧观望", plain)
+        self.assertIn("高波观望", plain)
+        for tr, data in zip(detail, rows, strict=True):
+            meter = tr[2].find(".//td[@style='padding-top:4px;']/table[@aria-label='SNR 历史分位与 80% 出手线']")
+            self.assertEqual(meter is not None, data["snr_pct"] is not None)
+        strip = next(tr for tr in dom.iter("tr") if tr.findtext("td/span") == "主轨状态")
+        self.assertEqual(["border-right:1px solid #e7e5e0;" in td.get("style") for td in strip],
+                         [True, True, False])
 
     def test_wrong_edition_is_never_used(self):
         report = sample()

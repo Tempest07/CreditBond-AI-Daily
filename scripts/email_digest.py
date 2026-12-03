@@ -178,7 +178,7 @@ def _shadow_status(shadow):
     record = (shadow.get("statistics") or {}).get("primary") or {}
     n = record.get("n")
     if n == 0:
-        settled = "累计非零结算 0 笔，胜率待首笔结算"
+        settled = "0 笔（待首笔结算）"
     elif n is not None:
         settled = f"累计非零结算 {n} 笔，胜率 {fmt_pct(record.get('win_rate'))}"
     else:
@@ -211,6 +211,8 @@ def _shadow_detail(label, side):
     score += f"\n历史 {fmt_pct(side.get('snr_pct'))}\n{threshold}"
     reasons = side.get("reasons")
     note = "；".join(reasons) if reasons else ("无否决" if reasons == [] else "原因待核")
+    if side.get("state") == "ABSTAIN_GUARD":
+        state = "高波观望" if "高波动" in note else "分歧观望"
     return label + "\n" + state, forecast, score, note
 
 
@@ -285,7 +287,8 @@ def _snr_bar(side):
     # The last fifth begins at the P80 line irrespective of the current percentile.
     bounds = sorted({0., pct, .8, 1.})
     parts = [(b-a, GOLD if a < pct else "#e4e0d8", a == .8) for a, b in pairwise(bounds)]
-    return _bar(parts, "SNR 历史分位与 80% 出手线", 4)
+    bar = _bar(parts, "SNR 历史分位与 80% 出手线", 4)
+    return _layout(_row(bar, "padding-top:4px;"))
 
 
 def _shadow_row(label, side):
@@ -378,9 +381,11 @@ def build_email_digest(report, reports, *, has_html_attachment=False, pdf_count=
                 + _gap(12) + _gap(10).join(cards))
 
     strip_cells = []
-    for heading, value, sub in (("主轨状态", main_state, mode), ("1Y 存单核验", ncd, receipt),
-                                ("前瞻累计结算" if shadow.get("mode") != "replay" else "回放累计结算", settlement, recent)):
-        strip_cells.append(f'<td width="33%" style="vertical-align:top;padding:8px 6px;"><span style="{SMALL}">{heading}</span>'
+    columns = (("主轨状态", main_state, mode), ("1Y 存单核验", ncd, receipt),
+               ("前瞻累计结算" if shadow.get("mode") != "replay" else "回放累计结算", settlement, recent))
+    for index, (heading, value, sub) in enumerate(columns):
+        divider = f"border-right:1px solid {LINE};" if index < len(columns) - 1 else ""
+        strip_cells.append(f'<td width="33%" style="vertical-align:top;padding:8px 6px;{divider}"><span style="{SMALL}">{heading}</span>'
                            f'<br><strong>{escape(value)}</strong><br><span style="{SMALL}">{escape(sub)}</span></td>')
     strip = _layout("<tr>" + "".join(strip_cells) + "</tr>", f"background-color:{SOFT};border:1px solid {LINE};")
     side_badge = _badge(f"旁路{short_state} · 存单{ncd}", color="#925e18", fill="#fbf6ec", border="#e8d6b3")
