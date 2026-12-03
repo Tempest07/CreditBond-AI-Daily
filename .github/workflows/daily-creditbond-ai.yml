@@ -3,6 +3,10 @@ name: Daily CreditBond AI Report
 on:
   workflow_dispatch:
     inputs:
+      reissue_20261203:
+        description: "Send the single authorized supplement from verified main run 47025770574"
+        type: boolean
+        default: false
       verify_only:
         description: "Generate and validate both reports without email, deployment, or production cache writes"
         type: boolean
@@ -29,7 +33,10 @@ concurrency:
 
 jobs:
   daily-report:
-    if: github.event.schedule != '35 12 * * *' && !inputs.settle_only
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ops/reissue-20261203' &&
+      github.actor == 'Tempest07' && github.run_attempt == '1' && inputs.reissue_20261203 &&
+      !inputs.verify_only && !inputs.cold_start && !inputs.settle_only
     runs-on: windows-latest
     timeout-minutes: 60
     permissions:
@@ -37,7 +44,8 @@ jobs:
       actions: read
 
     env:
-      VERIFY_ONLY: ${{ inputs.verify_only && 'true' || 'false' }}
+      # The regular pipeline only verifies. The supplemental step alone can send.
+      VERIFY_ONLY: 'true'
       COLD_START: ${{ inputs.cold_start && 'true' || 'false' }}
       PYTHONUTF8: "1"
       PYTHONIOENCODING: "utf-8"
@@ -57,6 +65,7 @@ jobs:
             throw 'Cold start is only available in verification mode.'
           }
           $day = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd')
+          if ($day -ne '2026-12-03') { throw 'The authorized supplemental issue has expired.' }
           $open = python -c "import sys; from datetime import date; from creditbond_ai.interbank_calendar import is_interbank_trading_day; print(int(is_interbank_trading_day(date.fromisoformat(sys.argv[1]))))" $day
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "day=$day" >> $env:GITHUB_OUTPUT
@@ -235,6 +244,60 @@ jobs:
           }
           python scripts/run_cloud_daily_report.py @reportArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Download the approved December 3 verification
+        uses: actions/download-artifact@v4
+        with:
+          name: creditbond-ai-verification
+          path: ${{ runner.temp }}/approved-reissue
+          github-token: ${{ github.token }}
+          run-id: 47025770574
+
+      - name: Check pinned acceptance and stage canonical inputs
+        shell: pwsh
+        run: |
+          $root = Join-Path $env:RUNNER_TEMP 'approved-reissue/data/dm_daily_master_curve_2020'
+          $acceptance = Join-Path $root 'processed/previous_close_delivery.json'
+          if ((Get-FileHash $acceptance).Hash -ne 'AC02066DAB99974DDD6DA3CAD5019C0B0EA34B523E78180BB8B4EFDFBA248424') {
+            throw 'Approved edition hashes do not match the verified main run.'
+          }
+          $source = 'data/dm_daily_master_curve_2020/processed/dm_features_latest.csv'
+          $expected = (Get-Content -Raw $acceptance | ConvertFrom-Json).features_sha256
+          if ((Get-FileHash $source).Hash -ne $expected) { throw 'Canonical input digest differs.' }
+          Copy-Item -LiteralPath $source -Destination (Join-Path $root 'processed/dm_features_latest.csv')
+
+      - name: Send the single authorized supplemental issue
+        shell: pwsh
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          RESEND_FROM: ${{ secrets.RESEND_FROM }}
+          RESEND_TO: ${{ secrets.RESEND_TO }}
+          CREDITBOND_REISSUE_MAIN_RUN: '47025770574'
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'approved-reissue'
+          $root = Join-Path $bundle 'data/dm_daily_master_curve_2020'
+          $files = Join-Path $bundle 'output/daily_reports'
+          $receipt = Join-Path $env:RUNNER_TEMP 'reissue-2026-12-03.json'
+          $primary = (Get-Content -Raw configs/production_models.json | ConvertFrom-Json).email_primary
+          $sendArgs = @('--subject', '【新版补发】信用债AI日报 2026-12-03（估值截至2026-12-02）',
+                        '--receipt-out', $receipt, '--json-report', "$root/reports_$primary/daily_dm_update_report.json",
+                        '--report', "$root/reports_$primary/daily_dm_update_report.html")
+          foreach ($edition in @('multi_model', 'single_model_multi_seed')) {
+            $sendArgs += @('--edition-json', "$root/reports_$edition/daily_dm_update_report.json",
+                           '--pdf', "$files/creditbond_ai_daily_2026-12-03_$edition.pdf")
+          }
+          python scripts/send_daily_report_resend.py @sendArgs *> (Join-Path $env:RUNNER_TEMP 'private-send.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Supplemental sender failed. Consult the acceptance receipt before any retry.' }
+          $accepted = Get-Content -Raw $receipt | ConvertFrom-Json
+          Write-Host "Accepted issue $($accepted.signal_date) HTTP $($accepted.status) ID $($accepted.id)."
+
+      - name: Preserve the separate provider receipt
+        if: ${{ always() && !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: creditbond-supplement-receipt-20261203
+          path: ${{ runner.temp }}/reissue-2026-12-03.json
+          if-no-files-found: warn
 
       # Keep the append-only market ledger across ephemeral runners, including a failed delivery retry.
       - name: Seal forward shadow checkpoint

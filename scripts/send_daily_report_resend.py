@@ -238,6 +238,11 @@ def send_with_resend(api_key: str, payload: dict) -> dict:
     issue = next(tag["value"] for tag in payload["tags"] if tag["name"] == "report_date")
     recipients = sorted(address.strip().casefold() for address in payload["to"])
     recipient_hash = hashlib.sha256("\n".join(recipients).encode("utf-8")).hexdigest()
+    idempotency_key = f"creditbond-daily/{issue}/{recipient_hash}"
+    if os.environ.get("CREDITBOND_REISSUE_MAIN_RUN") == "47025770574":
+        if issue != "2026_12_03":
+            raise ValueError("本次补发仅限 2026-12-03。")
+        idempotency_key = "creditbond-supplement/2026-12-03/47025770574"
     request = urllib.request.Request(
         RESEND_ENDPOINT,
         data=data,
@@ -246,7 +251,7 @@ def send_with_resend(api_key: str, payload: dict) -> dict:
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "User-Agent": "creditbond-ai-resend-client/1.0",
-            "Idempotency-Key": f"creditbond-daily/{issue}/{recipient_hash}",
+            "Idempotency-Key": idempotency_key,
         },
     )
     try:
