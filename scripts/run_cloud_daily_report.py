@@ -407,8 +407,6 @@ def main() -> int:
         email_cmd = [
             sys.executable,
             "scripts/send_daily_report_resend.py",
-            "--to",
-            recipient,
             "--json-report",
             str(primary["json"]),
             "--report",

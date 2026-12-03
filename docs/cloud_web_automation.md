@@ -39,7 +39,7 @@
 
 可选：
 
-- `RESEND_TO`：不填则默认发到 `yuweiqian@cib.com.cn`。
+- `RESEND_TO` 是自动日报的完整收件人名单。在[仓库 Actions Secrets 设置](https://github.com/Tempest07/CreditBond-AI-Daily/settings/secrets/actions)中维护，每行一个邮箱，也可用英文逗号分隔。每封邮件最多 50 个不同地址；所有收件人可看到 To 名单。
 - `CLOUDFLARE_API_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID`
 

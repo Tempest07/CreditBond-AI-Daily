@@ -11,6 +11,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from email import policy
 from email.utils import parseaddr
 from html.parser import HTMLParser
 from pathlib import Path
@@ -106,9 +107,26 @@ def _canonical_sender_address(from_email: str) -> str:
     return DAILY_REPORT_FROM
 
 
+def parse_recipients(value: str) -> list[str]:
+    lines = [line.strip() for line in value.splitlines() if line.strip()]
+    if not lines:
+        return []
+    header = policy.default.header_factory("To", ",".join(lines))
+    if header.defects or any(group.display_name is not None for group in header.groups):
+        raise ValueError("RESEND_TO 格式无效，请每行填一个邮箱，或用英文逗号分隔。")
+    distinct = {}
+    for address in header.addresses:
+        if not address.username or not address.domain:
+            raise ValueError("RESEND_TO 中有不完整的邮箱地址。")
+        distinct.setdefault(address.addr_spec.casefold(), str(address))
+    if not 1 <= len(distinct) <= 50:
+        raise ValueError("RESEND_TO 需要 1 至 50 个不同的收件邮箱。")
+    return [distinct[key] for key in sorted(distinct)]
+
+
 def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | None = None) -> dict:
-    recipient = args.to.strip()
-    if not args.dry_run and not (os.environ.get("RESEND_TO", "").strip() and recipient):
+    recipients = parse_recipients(args.to)
+    if not args.dry_run and not (os.environ.get("RESEND_TO", "").strip() and recipients):
         raise ValueError("正式发件需要非空 RESEND_TO 和收件地址。")
     report_path = resolve_path(args.report)
     json_path = resolve_path(args.json_report)
@@ -167,7 +185,7 @@ def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | 
 
     return {
         "from": _canonical_sender_address(args.from_email),
-        "to": [recipient] if recipient else [],
+        "to": recipients,
         "subject": subject,
         "text": plain_text,
         "html": report_html,
@@ -249,7 +267,8 @@ def send_with_resend(api_key: str, payload: dict) -> dict:
 
 
 def safe_payload(payload: dict) -> dict:
-    safe = {k: v for k, v in payload.items() if k not in {"attachments", "html"}}
+    safe = {k: v for k, v in payload.items() if k not in {"attachments", "html", "to"}}
+    safe["recipient_count"] = len(payload["to"])
     html_body = str(payload.get("html", ""))
     safe["html"] = f"<html body hidden in dry-run; {len(html_body)} chars>"
     safe["attachments"] = [{"filename": item["filename"], "content": "<base64 hidden>"} for item in payload.get("attachments", [])]
