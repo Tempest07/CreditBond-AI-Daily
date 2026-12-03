@@ -10,6 +10,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from io import BytesIO
 from email import policy
 from email.utils import parseaddr
 from pathlib import Path
@@ -23,12 +24,13 @@ from creditbond_ai.forecast_comparison_view import (
     check_edition_html, checked_editions, edition_key,
 )
 from creditbond_ai.forecast_groups import FORMULA_RESIDUAL, GROUP_NAMES
+from creditbond_ai.model_editions import MULTI_MODEL_EDITION
 from email_digest import build_email_digest
 
 
 RESEND_ENDPOINT = "https://api.resend.com/emails"
-DEFAULT_JSON = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.json"
-DEFAULT_HTML = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.html"
+DEFAULT_JSON = "data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.json"
+DEFAULT_HTML = "data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.html"
 DAILY_REPORT_FROM = "Daily_Report@tempest07.com"
 
 
@@ -48,7 +50,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--edition-json", action="append", default=[], help="Accepted report JSON for each edition.")
     parser.add_argument("--receipt-out", help="Atomically store the provider's successful acceptance receipt.")
     parser.add_argument("--report", default=DEFAULT_HTML, help="Full HTML report used for edition validation and optional attachment.")
-    parser.add_argument("--pdf", action="append", default=[], help="PDF report to attach; repeat for multiple files.")
+    parser.add_argument("--pdf", action="append", default=[], help="Accepted two-page multi-model PDF.")
     parser.add_argument("--attach-html", action="store_true", help="Attach the full HTML report as a file as well.")
     parser.add_argument("--api-key-env", default="RESEND_API_KEY")
     parser.add_argument("--dry-run", action="store_true")
@@ -102,39 +104,25 @@ def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | 
 
     edition_paths = [resolve_path(v) for v in args.edition_json]
     pdf_paths = [resolve_path(v) for v in args.pdf]
-    edition_html = {p: report_path if p == json_path else p.with_suffix(".html") for p in edition_paths}
-    # Use the same bytes for acceptance, rendering, attachments and the provider receipt.
-    snapshot = {p: p.read_bytes() for p in dict.fromkeys([json_path, report_path, *edition_paths, *edition_html.values(), *pdf_paths])}
+    if edition_paths and edition_paths != [json_path]:
+        raise ValueError("发件只接受多模型版主报告的同一份 JSON 原件。")
+    if len(pdf_paths) != 1 or pdf_paths[0].suffix.lower() != ".pdf":
+        raise ValueError("同一期日报须附一份多模型版 PDF。")
+    pdf = pdf_paths[0]
+    snapshot = {p: p.read_bytes() for p in (json_path, report_path, pdf)}
     report = json.loads(snapshot[json_path])
-    reports = []
-    edition_reports = {p: json.loads(snapshot[p]) for p in edition_paths}
-    if edition_paths or "forecast_groups" in report:
-        reports = checked_editions([edition_reports[p] for p in edition_paths], report, require_current=True)
-        for p in edition_paths:
-            check_edition_html(snapshot[edition_html[p]].decode("utf8"), edition_reports[p])
-        if len(pdf_paths) != 2 or any(p.suffix.lower() != ".pdf" for p in pdf_paths):
-            raise ValueError("同一期日报必须附两份 PDF，每架构一份。")
+    reports = checked_editions([report], report, require_current=True)
+    check_edition_html(snapshot[report_path].decode("utf8"), report)
     if not args.dry_run:
-        if not reports:
-            raise ValueError("正式发件需提供两种架构当期全部模型组的日报。")
-        receipt_editions = validate_issued_artifacts(report, json_path, report_path, pdf_paths, edition_paths, snapshot=snapshot)
-        pdf_by_hash = {hashlib.sha256(snapshot[p]).hexdigest(): p for p in pdf_paths}
-        for p in edition_paths:
-            json_hash = hashlib.sha256(snapshot[p]).hexdigest()
-            accepted = next(entry for entry in receipt_editions if entry["json"] == json_hash)
-            html_file = edition_html[p]
-            if hashlib.sha256(snapshot[html_file]).hexdigest() != accepted["html"]:
-                raise ValueError("报告 JSON 与同版 HTML 未通过同一项验收。")
-            if accepted_artifacts is not None:
-                accepted_artifacts.append({"key": edition_key(edition_reports[p]), "json": p, "html": html_file,
-                                           "pdf": pdf_by_hash[accepted["pdf"]], "sha256": accepted})
+        accepted, = validate_issued_artifacts(report, json_path, report_path, pdf_paths, snapshot=snapshot)
+        if accepted_artifacts is not None:
+            accepted_artifacts.append({"key": MULTI_MODEL_EDITION, "json": json_path, "html": report_path,
+                                       "pdf": pdf, "sha256": accepted})
     date_text = report_date(report)
     subject = args.subject or f"信用债AI日报 {date_text}"
-    if reports:
-        if "基线模型" not in subject or "近期拟合模型" not in subject:
-            subject += "｜基线模型与近期拟合模型"
-        if GROUP_NAMES[FORMULA_RESIDUAL] not in subject:
-            subject += "｜多模型版另含" + GROUP_NAMES[FORMULA_RESIDUAL]
+    for label in ("多模型版", GROUP_NAMES["baseline"], GROUP_NAMES["recent_fit"], GROUP_NAMES[FORMULA_RESIDUAL]):
+        if label not in subject:
+            subject += "｜" + label
     report_html, plain_text = build_email_digest(
         report, reports, has_html_attachment=args.attach_html, pdf_count=len(pdf_paths),
     )
@@ -158,7 +146,7 @@ def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | 
 
 def validate_issued_artifacts(report: dict, json_path: Path, html_path: Path, pdfs: list[Path],
                              edition_paths: list[Path] | None = None, *, snapshot: dict[Path, bytes] | None = None) -> list[dict]:
-    """Bind manual and scheduled sends to the same two-edition acceptance receipt."""
+    """Bind the exact multi-model attachment bytes to the current accepted issue."""
     from creditbond_ai.interbank_calendar import is_interbank_trading_day, previous_interbank_trading_day
 
     def digest(path: Path) -> str:
@@ -177,18 +165,19 @@ def validate_issued_artifacts(report: dict, json_path: Path, html_path: Path, pd
             or report.get("features_sha256") != live["features_sha256"] or receipt["features_sha256"] != live["features_sha256"]):
         raise ValueError("待发送日报日期或数据与当期前收盘验收回执不符。")
     editions = receipt["editions"]
-    json_hash = digest(json_path)
-    html_hash = digest(html_path)
-    if len(editions) != 2 or not any(e["json"] == json_hash and e["html"] == html_hash for e in editions):
-        raise ValueError("邮件正文和报告与双版验收回执不符。")
-    if any(digest(path) not in {e["pdf"] for e in editions} for path in pdfs):
-        raise ValueError("邮件PDF附件与双版验收回执不符。")
-    if edition_paths is not None:
-        for paths, kind in ((edition_paths, "json"), (pdfs, "pdf")):
-            accepted = {e[kind] for e in editions}
-            observed = {digest(path) for path in paths}
-            if len(paths) != 2 or len(accepted) != 2 or observed != accepted:
-                raise ValueError(f"邮件需要两份各自通过验收的 {kind.upper()} 原件。")
+    if (edition_key(report) != MULTI_MODEL_EDITION or receipt.get("edition_keys") != [MULTI_MODEL_EDITION]
+            or len(editions) != 1 or len(pdfs) != 1 or pdfs[0].suffix.lower() != ".pdf"):
+        raise ValueError("当期发件须有单独验收的一份多模型版 PDF。")
+    if edition_paths is not None and edition_paths != [json_path]:
+        raise ValueError("附件 JSON 与多模型版主报告不一致。")
+    pdf = pdfs[0]
+    if editions[0] != {"json": digest(json_path), "html": digest(html_path), "pdf": digest(pdf)}:
+        raise ValueError("多模型版 JSON、HTML 或 PDF 与当期验收哈希不符。")
+    from pypdf import PdfReader
+    pages = PdfReader(BytesIO(snapshot[pdf]) if snapshot is not None else pdf).pages
+    if len(pages) != 2 or any(abs(float(p.mediabox.width) - 595.28) > 2
+                              or abs(float(p.mediabox.height) - 841.89) > 2 for p in pages):
+        raise ValueError("多模型版 PDF 必须为两页 A4。")
     return editions
 
 
@@ -239,8 +228,8 @@ def attached_pdf_sha256(payload: dict) -> list[str]:
         hashlib.sha256(base64.b64decode(item["content"], validate=True)).hexdigest()
         for item in payload["attachments"] if Path(item["filename"]).suffix.lower() == ".pdf"
     ]
-    if len(pdf_hashes) != 2 or len(set(pdf_hashes)) != 2:
-        raise ValueError("发件回执需要实际邮件中的两份独立 PDF。")
+    if len(pdf_hashes) != 1:
+        raise ValueError("发件回执需要实际邮件中的唯一多模型版 PDF。")
     return pdf_hashes
 
 
@@ -252,6 +241,7 @@ def write_acceptance(path: Path, result: dict, payload: dict) -> dict:
         "signal_date": issue.replace("_", "-"),
         "accepted_at": datetime.now(timezone(timedelta(hours=8))).isoformat(),
         "payload_sha256": hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode("utf-8")).hexdigest(),
+        "edition_keys": [MULTI_MODEL_EDITION],
         "pdf_sha256": attached_pdf_sha256(payload),
     }
     with tempfile.NamedTemporaryFile(mode="w", encoding="utf8", dir=path.parent, delete=False) as tmp:

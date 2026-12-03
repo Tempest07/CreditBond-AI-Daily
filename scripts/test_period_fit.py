@@ -97,6 +97,27 @@ class RecentFitTest(unittest.TestCase):
             for m in parts[parts.role=="baseline"].itertuples():
                 self.assertNotEqual(baseline_gold[m.model], m.scaled_window_sha256)
 
+    def test_daily_edition_only_opens_its_own_frozen_members(self):
+        from creditbond_ai.period_fit import _asset_paths
+
+        key = "multi_model"
+        name = EDITION_IDENTITIES[key][0]
+        def active_assets(root, bundle, role, member):
+            self.assertEqual(member["edition"], key)
+            return _asset_paths(root, bundle, role, member)
+
+        with patch("creditbond_ai.period_fit._asset_paths", side_effect=active_assets) as opened:
+            members, result = build_period_fit(
+                self.path, self.members[self.members.edition == name], self.groups[self.groups.edition == name],
+                root=ROOT, edition_keys=[key],
+            )
+        self.assertEqual((opened.call_count, len(members), len(result)), (48, 48, 4))
+        gold = {self.spec["tenor_contract"][r["tenor"]]["target"]: r["recent_fit"]
+                for r in self.spec["golden_predictions"] if r["edition"] == key}
+        self.assertEqual(set(result.target), set(gold))
+        for _, row in result.iterrows():
+            np.testing.assert_allclose(row[PROBABILITIES].to_numpy(float), gold[row.target], atol=GOLDEN_ATOL, rtol=0)
+
     def test_clock_hash_members_and_weights_fail_closed(self):
         bad = self.members.copy()
         bad.loc[0, "features_sha256"] = "0" * 64

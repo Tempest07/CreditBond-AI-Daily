@@ -15,6 +15,7 @@ ROOT = Path(__file__).absolute().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0,str(ROOT))
 from creditbond_ai.interbank_calendar import is_interbank_trading_day, previous_interbank_trading_day, interbank_session_offset
+from creditbond_ai.model_editions import MULTI_MODEL_EDITION
 from creditbond_ai.previous_close import PREVIOUS_CLOSE_VERSION, CURVE_IDS
 REQUIRED_TENORS = ("3年", "5年", "10年", "20年")
 
@@ -43,6 +44,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--skip-fetch", action="store_true")
     parser.add_argument("--skip-email", action="store_true")
     parser.add_argument("--dry-run-email", action="store_true")
+    parser.add_argument("--attach-html", action="store_true", help="Also attach the accepted multi-model HTML.")
     parser.add_argument("--canonical-golden", default="configs/previous_close_golden_2026-09-03.json")
     return parser.parse_args()
 
@@ -92,8 +94,7 @@ def load_production_models(manifest_path: str | Path) -> tuple[dict, list[dict]]
                     missing.append(str(artifact))
     if missing:
         raise FileNotFoundError("生产模型产物缺失：" + "；".join(missing))
-    labels = "、".join(str(item.get("display_name")) for item in editions)
-    print(f"生产模型清单通过：{labels}并行，共 24 个模型，启用日 {manifest.get('activated_on')}。")
+    print("已核对冻结清单；本期运行多模型版 12 个基线成员。")
     return manifest, editions
 
 
@@ -252,177 +253,137 @@ def main() -> int:
     if production_manifest.get("feature_spec_version") != PREVIOUS_CLOSE_VERSION:
         raise ValueError("所选模型清单未配置前一交易日收盘推理协议。")
     out_dir = Path(args.out_dir)
-    artifacts = []
-    reports = []
-    canonical_hashes: list[str] = []
-    for index, edition in enumerate(editions):
-        model_dirs = [str(item) for item in edition["models"]]
-        report_dir = out_dir / str(edition["report_dir"])
-        json_report = report_dir / "daily_dm_update_report.json"
-        html_report = report_dir / "daily_dm_update_report.html"
-        pdf_path = ROOT / args.pdf_dir / (
-            f"creditbond_ai_daily_{today.isoformat()}_{edition['key']}.pdf"
-        )
-        daily_cmd = [
+    edition = next(item for item in editions if item["key"] == MULTI_MODEL_EDITION)
+    model_dirs = [str(item) for item in edition["models"]]
+    report_dir = out_dir / str(edition["report_dir"])
+    json_report = report_dir / "daily_dm_update_report.json"
+    html_report = report_dir / "daily_dm_update_report.html"
+    pdf_path = ROOT / args.pdf_dir / (
+        f"creditbond_ai_daily_{today.isoformat()}_{edition['key']}.pdf"
+    )
+    daily_cmd = [
+        sys.executable,
+        "-m",
+        "creditbond_ai.cli",
+        "daily-dm-update",
+        "--no-selective-shadow",
+        "--config",
+        "configs/dm_master_indicators.csv",
+        "--out-dir",
+        str(out_dir),
+        "--report-dir",
+        str(report_dir),
+        "--end-date",
+        data_end.isoformat(),
+        "--signal-date",
+        today.isoformat(),
+        "--model-ready-max-missing-ratio",
+        "0.2",
+        "--fallback-release-lag-days",
+        "20",
+        "--release-ledger",
+        "configs/dm_checkpoint_release_ledger.csv",
+        "--device",
+        args.device,
+        "--timeout",
+        "60",
+    ]
+    if args.start_date:
+        daily_cmd += ["--start-date", args.start_date]
+    if args.full_refresh:
+        daily_cmd.append("--full-refresh")
+    if args.skip_fetch:
+        daily_cmd.append("--skip-fetch")
+    for model_dir in model_dirs:
+        daily_cmd += ["--model-dir", model_dir]
+    run(daily_cmd)
+    validate_report_has_model_data(
+        json_report,
+        expected_model_count=len(model_dirs),
+        expected_edition=str(edition["key"]),
+        expected_model_dirs=model_dirs,
+    )
+    canonical_path = out_dir / "processed" / "dm_features_latest.csv"
+    report = json.loads(json_report.read_text(encoding="utf-8"))
+    if Path(report.get("features_path", "")) != canonical_path:
+        raise RuntimeError(f"日报没有读取标准输入：{report.get('features_path')}")
+    canonical_hash = file_sha256(canonical_path)
+    validate_previous_close_report(report, today, canonical_hash)
+    run(
+        [
             sys.executable,
-            "-m",
-            "creditbond_ai.cli",
-            "daily-dm-update",
-            "--no-selective-shadow",
-            "--config",
-            "configs/dm_master_indicators.csv",
-            "--out-dir",
-            str(out_dir),
-            "--report-dir",
-            str(report_dir),
-            "--end-date",
-            data_end.isoformat(),
-            "--signal-date",
-            today.isoformat(),
-            "--model-ready-max-missing-ratio",
-            "0.2",
-            "--fallback-release-lag-days",
-            "20",
-            "--release-ledger",
-            "configs/dm_checkpoint_release_ledger.csv",
+            "scripts/validate_canonical_input.py",
+            "--canonical",
+            str(canonical_path),
+            "--reference",
+            args.canonical_golden,
+            "--edition", MULTI_MODEL_EDITION,
+            "--production-models",
+            args.production_models,
             "--device",
             args.device,
-            "--timeout",
-            "60",
+            "--out",
+            str(out_dir / "processed" / "canonical_input_gate.json"),
         ]
-        if args.start_date:
-            daily_cmd += ["--start-date", args.start_date]
-        if args.full_refresh:
-            daily_cmd.append("--full-refresh")
-        if args.skip_fetch or index > 0:
-            daily_cmd.append("--skip-fetch")
-        for model_dir in model_dirs:
-            daily_cmd += ["--model-dir", model_dir]
-        run(daily_cmd)
-        validate_report_has_model_data(
-            json_report,
-            expected_model_count=len(model_dirs),
-            expected_edition=str(edition["key"]),
-            expected_model_dirs=model_dirs,
-        )
-        canonical_path = out_dir / "processed" / "dm_features_latest.csv"
-        report_payload = json.loads(json_report.read_text(encoding="utf-8"))
-        if Path(report_payload.get("features_path", "")) != canonical_path:
-            raise RuntimeError(f"日报没有读取标准输入：{report_payload.get('features_path')}")
-        canonical_hashes.append(file_sha256(canonical_path))
-        validate_previous_close_report(report_payload, today, canonical_hashes[-1])
-        if index == 0:
-            run(
-                [
-                    sys.executable,
-                    "scripts/validate_canonical_input.py",
-                    "--canonical",
-                    str(canonical_path),
-                    "--reference",
-                    args.canonical_golden,
-                    "--production-models",
-                    args.production_models,
-                    "--device",
-                    args.device,
-                    "--out",
-                    str(out_dir / "processed" / "canonical_input_gate.json"),
-                ]
-            )
-        reports.append(report_payload)
-        artifacts.append(
-            {
-                "key": edition["key"],
-                "display_name": edition["display_name"],
-                "json": json_report,
-                "html": html_report,
-                "pdf": pdf_path,
-            }
-        )
-
-    if len(set(canonical_hashes)) != 1:
-        raise RuntimeError("两个并行版本使用的标准输入文件不一致。")
+    )
 
     from creditbond_ai.previous_close_gate import validate_live_window
     live_gate = validate_live_window(canonical_path,out_dir/"raw",out_dir/"processed/dm_availability_ledger.csv",
                                      data_end.isoformat())
     if (not live_gate["passed"] or not live_gate["observation_store_compared"]
-            or live_gate["features_sha256"] != canonical_hashes[0]):
-        raise RuntimeError("发件门禁与两版实际推理使用的输入文件不一致。")
+            or live_gate["features_sha256"] != canonical_hash):
+        raise RuntimeError("发件门禁与多模型版实际推理使用的输入文件不一致。")
     (out_dir/"processed/previous_close_live_gate.json").write_text(
         json.dumps(live_gate,ensure_ascii=False,indent=2),encoding="utf8")
     from creditbond_ai.daily import _run_gated_selective_shadow, write_daily_html, write_daily_markdown
     from creditbond_ai.daily_groups import attach_forecast_groups
     from creditbond_ai.paired_delivery import matured_summary
 
-    attach_forecast_groups(reports, canonical_path, root=ROOT)
+    attach_forecast_groups([report], canonical_path, root=ROOT)
     history = matured_summary(out_dir, today.isoformat(), canonical_path, live_gate=live_gate)
-    # Both editions share the same market input. Lock the sidecar only after the paired checks.
+    # Lock the sidecar only after the issued members and their market input pass.
     if os.environ.get("CREDITBOND_SHADOW_STATE_READY") == "0":
         shadow = {"status": "error", "reason": "旁路私有种子或历史账本未恢复。"}
     else:
-        shadow = _run_gated_selective_shadow(reports[0], out_dir, fetch_ncd=not args.skip_fetch, gate=live_gate)
-    for item, report in zip(artifacts, reports, strict=True):
-        report["selective_shadow"] = shadow
-        report["forecast_comparison_history"] = history["editions"][item["key"]]
-        report["forecast_comparison_comparable_history"] = history["comparable_editions"][item["key"]]
-        report["forecast_comparison_latest_issues"] = history["latest_issues"][item["key"]]
-        item["json"].write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf8")
-        write_daily_html(report, item["html"])
-        write_daily_markdown(report, report["markdown_report_path"])
-        run([sys.executable, "scripts/build_daily_report_pdf.py",
-             "--json-report", str(item["json"]), "--html-report", str(item["html"]), "--out", str(item["pdf"])])
+        shadow = _run_gated_selective_shadow(report, out_dir, fetch_ncd=not args.skip_fetch, gate=live_gate)
+    report["selective_shadow"] = shadow
+    report["forecast_comparison_history"] = history["editions"][MULTI_MODEL_EDITION]
+    report["forecast_comparison_comparable_history"] = history["comparable_editions"][MULTI_MODEL_EDITION]
+    report["forecast_comparison_latest_issues"] = history["latest_issues"][MULTI_MODEL_EDITION]
+    json_report.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf8")
+    write_daily_html(report, html_report)
+    write_daily_markdown(report, report["markdown_report_path"])
+    run([sys.executable, "scripts/build_daily_report_pdf.py",
+         "--json-report", str(json_report), "--html-report", str(html_report), "--out", str(pdf_path)])
 
     delivery = {
         "signal_date": today.isoformat(), "valuation_date": data_end.isoformat(),
-        "features_sha256": canonical_hashes[0],
-        "editions": [
-            {kind: file_sha256(item[kind]) for kind in ("json", "html", "pdf")}
-            for item in artifacts
-        ],
+        "features_sha256": canonical_hash,
+        "edition_keys": [MULTI_MODEL_EDITION],
+        "editions": [{"json": file_sha256(json_report), "html": file_sha256(html_report), "pdf": file_sha256(pdf_path)}],
     }
     (out_dir / "processed/previous_close_delivery.json").write_text(
         json.dumps(delivery, indent=2), encoding="utf8"
     )
-    primary_key = str(production_manifest.get("email_primary"))
-    primary = next((item for item in artifacts if item["key"] == primary_key), None)
-    if primary is None:
-        raise ValueError(f"找不到邮件主版本：{primary_key}")
-    site_cmd = [
-            sys.executable,
-            "scripts/publish_daily_site.py",
-            "--json-report",
-            str(primary["json"]),
-            "--html-report",
-            str(primary["html"]),
-            "--pdf",
-            str(primary["pdf"]),
-            "--out-dir",
-            args.site_dir,
-        ]
-    for item in artifacts:
-        site_cmd += ["--edition-files", str(item["json"]), str(item["html"]), str(item["pdf"])]
-    run(site_cmd)
+    run([sys.executable, "scripts/publish_daily_site.py",
+         "--json-report", str(json_report), "--html-report", str(html_report),
+         "--pdf", str(pdf_path), "--out-dir", args.site_dir,
+         "--edition-files", str(json_report), str(html_report), str(pdf_path)])
 
     if not args.skip_email:
         email_cmd = [
-            sys.executable,
-            "scripts/send_daily_report_resend.py",
-            "--json-report",
-            str(primary["json"]),
-            "--report",
-            str(primary["html"]),
-            "--subject",
-            f"信用债AI日报 {today.isoformat()}（估值截至{data_end.isoformat()}）",
+            sys.executable, "scripts/send_daily_report_resend.py",
+            "--json-report", str(json_report), "--report", str(html_report),
+            "--pdf", str(pdf_path), "--edition-json", str(json_report),
+            "--subject", f"信用债策略日报 · 多模型版 {today.isoformat()}（估值截至{data_end.isoformat()}）",
         ]
-        for item in artifacts:
-            email_cmd += ["--pdf", str(item["pdf"]), "--edition-json", str(item["json"])]
+        if args.attach_html:
+            email_cmd.append("--attach-html")
         if args.dry_run_email:
             email_cmd.append("--dry-run")
         run(email_cmd)
 
-    print("双模型日报完成：")
-    for item in artifacts:
-        print(f"- {item['display_name']} HTML={item['html']} PDF={item['pdf']}")
+    print(f"多模型版日报完成：HTML={html_report} PDF={pdf_path}")
     print(f"- SITE={ROOT / args.site_dir}")
     return 0
 

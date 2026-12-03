@@ -7,12 +7,13 @@ from datetime import datetime
 import hashlib
 import io
 import json
-import re
 from pathlib import Path
 import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+
+from pypdf import PdfWriter
 
 sys.path.insert(0, str(Path(__file__).absolute().parent))
 import publish_daily_site as site
@@ -89,6 +90,8 @@ class PairedPresentation(unittest.TestCase):
             self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], table)
 
     def setUp(self):
+        site_clock = self.enterContext(patch.object(site, "datetime"))
+        site_clock.now.return_value = datetime.fromisoformat("2026-12-03T08:00:00+08:00")
         self.enterContext(patch.dict(mail.os.environ, {"RESEND_TO": "configured@example.test"}))
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -103,22 +106,29 @@ class PairedPresentation(unittest.TestCase):
             paths = [root / f"report.{kind}" for kind in ("json", "html", "pdf")]
             paths[0].write_text(json.dumps(report, ensure_ascii=False), encoding="utf8")
             paths[1].write_text(add_comparison_html(ORIGINAL, report), encoding="utf8")
-            paths[2].write_bytes(b"%PDF-" + key.encode())
+            writer = PdfWriter()
+            writer.add_metadata({"/Title": key})
+            for _ in range(2):
+                writer.add_blank_page(595.28, 841.89)
+            writer.write(paths[2])
             self.reports[key] = report
             self.files[key] = paths
             receipts.append({path.suffix[1:]: hashlib.sha256(path.read_bytes()).hexdigest() for path in paths})
-        self.primary = self.reports["single_model_multi_seed"]
-        self.primary_paths = self.files["single_model_multi_seed"]
+        self.primary = self.reports["multi_model"]
+        self.primary_paths = self.files["multi_model"]
         self.state = self.root / "processed"
         self.state.mkdir()
         live = {key: self.primary[key] for key in ("signal_date", "features_sha256", "valuation_date")}
-        (self.state / "previous_close_delivery.json").write_text(json.dumps(dict(live, editions=receipts)), encoding="utf8")
+        self.old_receipt = dict(live, editions=receipts)
+        self.new_receipt = dict(live, edition_keys=["multi_model"], editions=[receipts[0]])
+        self.receipt_path = self.state / "previous_close_delivery.json"
+        self.receipt_path.write_text(json.dumps(self.new_receipt), encoding="utf8")
         (self.state / "previous_close_live_gate.json").write_text(
             json.dumps(dict(live, feature_spec_version="dm-previous-close-v2", passed=True, observation_store_compared=True)),
             encoding="utf8")
         self.args = argparse.Namespace(
-            json_report=self.primary_paths[0], report=self.primary_paths[1], edition_json=[v[0] for v in self.files.values()],
-            pdf=[v[2] for v in self.files.values()], from_email="sender@example.com", to="reader@example.com",
+            json_report=self.primary_paths[0], report=self.primary_paths[1], edition_json=[self.primary_paths[0]],
+            pdf=[self.primary_paths[2]], from_email="sender@example.com", to="reader@example.com",
             subject="", dry_run=True, attach_html=False, receipt_out=self.root / "provider.json", api_key_env="MOCK_RESEND",
         )
 
@@ -135,8 +145,15 @@ class PairedPresentation(unittest.TestCase):
         transport.assert_called_once()
         body = json.loads(transport.call_args.args[0].data)
         self.assertEqual(body["to"], ["reader1@example.test", "reader2@example.test"])
-        self.assertEqual(len(body["attachments"]), 2)
+        self.assertEqual(len(body["attachments"]), 1)
         self.assertNotIn("reader1@example.test", json.dumps(mail.safe_payload(payload)))
+
+    def test_default_and_cloud_subjects_name_edition_and_each_group_once(self):
+        for subject in ("", "信用债策略日报 · 多模型版", "基线模型与近期拟合模型 · 多模型版"):
+            self.args.subject = subject
+            actual = mail.build_payload(self.args)["subject"]
+            for label in ("多模型版", *GROUP_NAMES.values()):
+                self.assertEqual(actual.count(label), 1)
 
     def test_recipient_list_validation_and_limit(self):
         addresses = [f"reader{i}@example.test" for i in range(50)]
@@ -165,8 +182,8 @@ class PairedPresentation(unittest.TestCase):
                 self.assertNotRegex(plain, r"</?(?:html|table|td|span|style|svg)\b")
                 for body in (html, plain):
                     self.assertNotIn("WEB_ONLY_SENTINEL", body)
-                    for name, _detail in EDITION_IDENTITIES.values():
-                        self.assertIn(name, body)
+                    self.assertIn("多模型版", body)
+                    self.assertNotIn("单模型多种子版", body)
                     for field in ("signal_date", "valuation_date", "evaluation_end_date"):
                         self.assertIn(self.primary[field], body)
                     self.assertIn("PDF", body)
@@ -179,108 +196,38 @@ class PairedPresentation(unittest.TestCase):
                     self.assertIn(name, payload["subject"])
         self.assertEqual(add_comparison_html(original, self.primary), original)
 
-    def _digest_inputs(self):
-        snapshots = []
-        for key, report in self.reports.items():
-            tenors = []
-            for index, term in enumerate(TENORS):
-                # Opposite, active 3Y calls in the two editions; all other tenors observe.
-                bear = .61 if key == "multi_model" else .15
-                bull = .20 if key == "multi_model" else .65
-                if index:
-                    bear, bull = .40, .25
-                probs = {"看空": bear, "看多": bull, "震荡": 1 - bear - bull}
-                baseline = report["forecast_groups"]["baseline"]["tenors"][term]
-                baseline.update(probabilities=probs, direction="收益率上行" if bear > bull else "收益率下行")
-                tenors.append({"label": term, "available": True, "latest_yield": 1.2345 + index,
-                               "change_1d_bp": -1.1 - index, "change_5d_bp": 2.2 + index,
-                               "change_20d_bp": -3.3 - index,
-                               "ensemble_prediction": {"probabilities": probs, "is_active": index == 0}})
-            report["market_snapshot"] = {"tenors": tenors}
-            states = ("ACTION_STRONG", "IN_FLIGHT", "LOW_VOL_CARRY", "ABSTAIN_GUARD")
-            rows = [{"tenor": tenor, "state": state, "snr": 1.26 + i, "direction": -1,
-                     "flight": {"direction": -1, "day": 2}} for i, (tenor, state) in enumerate(zip(
-                         ("AAA3Y", "AAA5Y", "AAA10Y", "AAAp20Y"), states))]
-            report["selective_shadow"] = {"status": "ok", "market_state": "ACTION_STRONG",
-                                          "ncd_status": "verified", "rows": rows}
-            snapshots.append(report)
-        return snapshots
+    @patch("send_daily_report_resend.datetime")
+    def test_old_or_truncated_receipt_cannot_authorize_new_send(self, clock):
+        clock.now.return_value = datetime.fromisoformat("2026-12-01T08:00:00+08:00")
+        self.args.dry_run = False
+        for receipt in (self.old_receipt, {**self.old_receipt, "editions": self.new_receipt["editions"]},
+                        {**self.old_receipt, "edition_keys": ["multi_model"]}):
+            self.receipt_path.write_text(json.dumps(receipt), encoding="utf8")
+            with self.subTest(receipt=receipt), self.assertRaises(ValueError):
+                mail.build_payload(self.args)
 
-    def test_digest_shows_four_tenors_strict_probabilities_and_shadow(self):
-        from email_digest import build_email_digest
+    @patch("send_daily_report_resend.datetime")
+    def test_page_count_and_a4_gate_on_the_attached_bytes(self, clock):
+        clock.now.return_value = datetime.fromisoformat("2026-12-01T08:00:00+08:00")
+        self.args.dry_run = False
+        pdf = self.primary_paths[2]
+        for dims in ([(595, 842)], [(595, 842)] * 3, [(595, 842), (612, 792)]):
+            writer = PdfWriter()
+            for width, height in dims:
+                writer.add_blank_page(width, height)
+            writer.write(pdf)
+            self.new_receipt["editions"][0]["pdf"] = hashlib.sha256(pdf.read_bytes()).hexdigest()
+            self.receipt_path.write_text(json.dumps(self.new_receipt), encoding="utf8")
+            with self.subTest(dims=dims), self.assertRaisesRegex(ValueError, "A4"):
+                mail.build_payload(self.args)
 
-        editions = self._digest_inputs()
-        html, plain = build_email_digest(self.primary, editions)
-        from test_selective_signal_render import ReportDOM, words
-        dom = ReportDOM(html).root
-        for node in dom.iter():
-            style = node.get("style", "")
-            if re.search(r"(?:^|;)\s*color\s*:\s*#(?:b91c1c|147a53)\b", style, re.I):
-                self.assertRegex(words(node), r"^(?:看多|看空|偏多|偏空|[+-]\d+(?:\.\d+)?(?:\s*bp)?)$")
-
-        table_rows = {}
-        for row in dom.iter("tr"):
-            cells = [cell for cell in row if cell.tag in ("td", "th")]
-            if len(cells) == 5:
-                table_rows[words(cells[0])] = [words(cell) for cell in cells]
-        for index, (tenor, state) in enumerate(zip(TENORS, ("强信号", "在途", "票息", "观望"))):
-            term = tenor.replace("年", "Y")
-            cells, = [cells for label, cells in table_rows.items() if label.startswith(term)]
-            self.assertIn(f"{1.2345 + index:.4f}%", cells[1])
-            for value in (f"{-1.1 - index:.1f}", f"+{2.2 + index:.1f}", f"{-3.3 - index:.1f}"):
-                self.assertIn(value, cells[2])
-            self.assertIn(state, cells[4])
-            self.assertIn(f"{1.26 + index:.2f}", cells[4])
-            if not index:
-                self.assertRegex(cells[3], r"61(?:\.0)?%")
-                self.assertRegex(cells[3], r"65(?:\.0)?%")
-            else:
-                self.assertRegex(cells[3], r"40(?:\.0)?%")
-            for value in (term, f"{1.2345 + index:.4f}%", state, f"{1.26 + index:.2f}"):
-                self.assertIn(value, plain)
-        for body in (html, plain):
-            for label in ("存单", "已核验", "SNR", "看多", "看空", "AAA+"):
-                self.assertIn(label, body)
-            self.assertNotRegex(body, r"(?i)\b(?:none|nan)\b")
-        self.assertRegex(plain, r"多模型版[^\n]{0,60}看空")
-        self.assertRegex(plain, r"单模型多种子版[^\n]{0,60}看多")
-
-    def test_digest_respects_stored_strict_decisions(self):
-        from email_digest import build_email_digest
-
-        editions = self._digest_inputs()
-        for report in editions:
-            for term in report["market_snapshot"]["tenors"]:
-                term["ensemble_prediction"]["is_active"] = False
-        _, plain = build_email_digest(self.primary, editions)
-        # Even an apparently qualifying 65% is inactive in the frozen signal ledger.
-        self.assertRegex(plain, r"单模型多种子版[^\n]{0,60}(?:观望|未激活|无有效方向|无激活)")
-        for report in editions:
-            for term in report["market_snapshot"]["tenors"]:
-                del term["ensemble_prediction"]["is_active"]
-        _, plain = build_email_digest(self.primary, editions)
-        self.assertRegex(plain, r"待核|待补|缺失|未提供|暂无")
-
-    def test_digest_distinguishes_ncd_fallback_from_unavailable_shadow(self):
-        from email_digest import build_email_digest
-
-        editions = self._digest_inputs()
-        for report in editions:
-            report["selective_shadow"]["ncd_status"] = "missing_fallback"
-            del report["market_snapshot"]["tenors"][0]["latest_yield"]
-            report["market_snapshot"]["tenors"][1]["change_1d_bp"] = None
-        html, plain = build_email_digest(self.primary, editions)
-        for body in (html, plain):
-            self.assertRegex(body, r"缺失|放行")
-            self.assertNotIn("已核验", body)
-            self.assertNotIn("1.2345%", body)
-            self.assertNotRegex(body, r"(?i)\b(?:none|nan)\b")
-        for report in editions:
-            report["selective_shadow"] = {"status": "error"}
-        html, plain = build_email_digest(self.primary, editions)
-        for body in (html, plain):
-            self.assertRegex(body, r"待补|未提供|未核验|未取得|缺失|不可用|异常|未就绪|暂无")
-            self.assertNotIn("已核验", body)
+    def test_default_edition_json_and_wrong_primary(self):
+        self.args.edition_json = []
+        self.assertEqual(len(mail.build_payload(self.args)["attachments"]), 1)
+        self.args.json_report, self.args.report, other_pdf = self.files["single_model_multi_seed"]
+        self.args.pdf = [other_pdf]
+        with self.assertRaises(ValueError):
+            mail.build_payload(self.args)
 
     def test_missing_group_term_architecture_or_wrong_window_stops(self):
         bad = copy.deepcopy(self.primary)
@@ -291,11 +238,11 @@ class PairedPresentation(unittest.TestCase):
         del bad["forecast_groups"]["baseline"]["tenors"]["20年"]
         with self.assertRaises(ValueError):
             add_comparison_html(ORIGINAL, bad)
-        bad = copy.deepcopy(self.reports["multi_model"])
+        bad = copy.deepcopy(self.reports["single_model_multi_seed"])
         bad["evaluation_end_date"] = "2026-12-08"
         with self.assertRaises(ValueError):
             checked_editions([bad, self.primary], self.primary)
-        self.args.edition_json.pop()
+        self.args.edition_json.append(self.files["single_model_multi_seed"][0])
         with self.assertRaises(ValueError):
             mail.build_payload(self.args)
 
@@ -305,8 +252,8 @@ class PairedPresentation(unittest.TestCase):
         del archived["forecast_comparison_history"][FORMULA_RESIDUAL]
         self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], add_comparison_html(ORIGINAL, archived))
         with self.assertRaises(ValueError):
-            checked_editions([archived, self.primary], self.primary, require_current=True)
-        wrong = copy.deepcopy(self.primary)
+            checked_editions([archived], archived, require_current=True)
+        wrong = copy.deepcopy(self.reports["single_model_multi_seed"])
         wrong["forecast_groups"][FORMULA_RESIDUAL] = self.reports["multi_model"]["forecast_groups"][FORMULA_RESIDUAL]
         with self.assertRaises(ValueError):
             add_comparison_html(ORIGINAL, wrong)
@@ -339,47 +286,67 @@ class PairedPresentation(unittest.TestCase):
         self.assertNotIn(GROUP_NAMES[FORMULA_RESIDUAL], last_line)
 
     @patch("send_daily_report_resend.datetime")
-    def test_live_gate_binds_both_json_and_both_attachments(self, clock):
+    def test_live_gate_binds_json_html_and_single_pdf(self, clock):
         clock.now.return_value = datetime.fromisoformat("2026-12-01T08:00:00+08:00")
         self.args.dry_run = False
-        self.assertEqual(len(mail.build_payload(self.args)["attachments"]), 2)
-        first, second = self.args.pdf
-        for invalid in ([], [first], [first, first], [first, second, first]):
+        self.assertEqual(len(mail.build_payload(self.args)["attachments"]), 1)
+        first = self.primary_paths[2]
+        other = self.files["single_model_multi_seed"][2]
+        for invalid in ([], [other], [first, first], [first, other]):
             self.args.pdf = invalid
             with self.subTest(pdfs=invalid), self.assertRaises(ValueError):
                 mail.build_payload(self.args)
-        self.args.pdf = [second, first]
-        self.assertEqual(len(mail.build_payload(self.args)["attachments"]), 2)
-        original = second.read_bytes()
-        second.write_bytes(original + b"changed")
-        with self.assertRaises(ValueError):
-            mail.build_payload(self.args)
-        second.write_bytes(original)
-        self.args.edition_json[0].write_text(self.args.edition_json[0].read_text(encoding="utf8") + " ", encoding="utf8")
-        with self.assertRaises(ValueError):
-            mail.build_payload(self.args)
+        self.args.pdf = [first]
+        for path in self.primary_paths:
+            original = path.read_bytes()
+            path.write_bytes(original + b" ")
+            with self.subTest(path=path), self.assertRaises(ValueError):
+                mail.build_payload(self.args)
+            path.write_bytes(original)
 
     def test_site_links_preserve_originals_and_legacy_archives(self):
+        self.receipt_path.write_text(json.dumps(self.old_receipt), encoding="utf8")
         site_args = argparse.Namespace(json_report=self.primary_paths[0], html_report=self.primary_paths[1],
                                       pdf=self.primary_paths[2], out_dir=self.root / "site",
                                       edition_files=list(self.files.values()))
         with patch.object(site, "parse_args", return_value=site_args), redirect_stdout(io.StringIO()):
             self.assertEqual(site.main(), 0)
         day = self.primary["signal_date"]
-        index = (site_args.out_dir / "index.html").read_text(encoding="utf8")
-        for folder in ("latest", f"history/{day}"):
-            dest = site_args.out_dir / folder
-            manifest = json.loads((dest / "editions.json").read_text(encoding="utf8"))
-            for key, paths in self.files.items():
-                for path in paths:
-                    kind = path.suffix[1:]
-                    link = manifest["editions"][key]["files"][kind]
-                    self.assertIn(f'latest/{link}', index)
-                    self.assertEqual(path.read_bytes(), (dest / link).read_bytes())
-            self.assertEqual((dest / "report.json").read_bytes(), self.primary_paths[0].read_bytes())
+        self.assertFalse((site_args.out_dir / "latest").exists())
+        self.assertFalse((site_args.out_dir / "index.html").exists())
+        self.assertFalse((site_args.out_dir / "site_manifest.json").exists())
+        dest = site_args.out_dir / "history" / day
+        index = (dest / "index.html").read_text(encoding="utf8")
+        manifest = json.loads((dest / "editions.json").read_text(encoding="utf8"))
+        for key, paths in self.files.items():
+            for path in paths:
+                kind = path.suffix[1:]
+                link = manifest["editions"][key]["files"][kind]
+                self.assertIn(f'href="{link}"', index)
+                self.assertEqual(path.read_bytes(), (dest / link).read_bytes())
+        self.assertEqual((dest / "report.json").read_bytes(), self.primary_paths[0].read_bytes())
         site_args.edition_files = list(self.files.values())[:1]
         with patch.object(site, "parse_args", return_value=site_args), self.assertRaises(ValueError):
             site.main()
+        self.receipt_path.write_text(json.dumps(self.new_receipt), encoding="utf8")
+        with patch.object(site, "parse_args", return_value=site_args), redirect_stdout(io.StringIO()):
+            self.assertEqual(site.main(), 0)
+        latest = site_args.out_dir / "latest"
+        self.assertEqual(set(json.loads((latest / "editions.json").read_bytes())["editions"]), {"multi_model"})
+        self.assertNotIn("单模型多种子版", (site_args.out_dir / "index.html").read_text(encoding="utf8"))
+        self.assertEqual((latest / "report.pdf").read_bytes(), self.primary_paths[2].read_bytes())
+        for path in self.files["single_model_multi_seed"]:
+            suffix = path.suffix
+            self.assertFalse((latest / "single_model_multi_seed" / ("report" + suffix)).exists())
+            historical = site_args.out_dir / "history" / day / "single_model_multi_seed" / ("report" + suffix)
+            self.assertEqual(historical.read_bytes(), path.read_bytes())
+        self.assertEqual(set(json.loads((historical.parent.parent / "editions.json").read_bytes())["editions"]), set(self.files))
+        before = {path: path.read_bytes() for path in site_args.out_dir.rglob("*") if path.is_file()}
+        self.receipt_path.write_text(json.dumps(self.old_receipt), encoding="utf8")
+        site_args.edition_files = list(self.files.values())
+        with patch.object(site, "parse_args", return_value=site_args), redirect_stdout(io.StringIO()):
+            self.assertEqual(site.main(), 0)
+        self.assertEqual(before, {path: path.read_bytes() for path in site_args.out_dir.rglob("*") if path.is_file()})
         legacy = {"signal_date": "2026-11-30", "valuation_date": "2026-11-27", "evaluation_end_date": "2026-12-04"}
         old = self.root / "legacy.json"
         old.write_text(json.dumps(legacy), encoding="utf8")
@@ -389,6 +356,31 @@ class PairedPresentation(unittest.TestCase):
             self.assertEqual(site.main(), 0)
         self.assertEqual((site_args.out_dir / "history/2026-11-30/report.json").read_bytes(), old.read_bytes())
         self.assertTrue((site_args.out_dir / f"history/{day}/editions.json").exists())
+        old_index = (site_args.out_dir / "history/2026-11-30/index.html").read_text(encoding="utf8")
+        for suffix in ("html", "pdf", "json"):
+            self.assertIn(f'href="report.{suffix}"', old_index)
+        self.assertNotIn('href="latest/', old_index)
+        original_index = (site_args.out_dir / "index.html").read_bytes()
+        self.assertIn("多模型版", original_index.decode("utf8"))
+        self.assertEqual((latest / "report.json").read_bytes(), self.primary_paths[0].read_bytes())
+        for when in ("2026-12-03", day):
+            old.write_text(json.dumps({**legacy, "signal_date": when}), encoding="utf8")
+            with patch.object(site, "parse_args", return_value=site_args), self.assertRaises(ValueError):
+                site.main()
+        self.assertEqual((site_args.out_dir / "index.html").read_bytes(), original_index)
+
+
+    def test_history_import_cannot_overwrite_signed_single_edition_on_same_date(self):
+        site_args = argparse.Namespace(json_report=self.primary_paths[0], html_report=self.primary_paths[1],
+                                      pdf=self.primary_paths[2], out_dir=self.root / "site", edition_files=[self.primary_paths])
+        with patch.object(site, "parse_args", return_value=site_args), redirect_stdout(io.StringIO()):
+            self.assertEqual(site.main(), 0)
+        before = {path: path.read_bytes() for path in site_args.out_dir.rglob("*") if path.is_file()}
+        self.receipt_path.write_text(json.dumps(self.old_receipt), encoding="utf8")
+        site_args.edition_files = list(self.files.values())
+        with patch.object(site, "parse_args", return_value=site_args), self.assertRaisesRegex(ValueError, "同日"):
+            site.main()
+        self.assertEqual(before, {path: path.read_bytes() for path in site_args.out_dir.rglob("*") if path.is_file()})
 
     @patch("send_daily_report_resend.send_with_resend")
     def test_receipt_requires_provider_acceptance_and_id(self, transport):
@@ -410,7 +402,6 @@ class PairedPresentation(unittest.TestCase):
             confirm.assert_not_called()
             self.assertFalse(self.args.receipt_out.exists())
             self.args.dry_run = False
-            self.args.pdf.reverse()
             transport.return_value = {"ok": False, "status": 429, "response": {}}
             self.assertNotEqual(mail.main(), 0)
             self.assertFalse(self.args.receipt_out.exists())
@@ -423,6 +414,7 @@ class PairedPresentation(unittest.TestCase):
             self.assertEqual(mail.main(), 0)
             receipt = json.loads(self.args.receipt_out.read_text(encoding="utf8"))
             self.assertEqual((receipt["id"], receipt["signal_date"]), ("accepted-id", "2026-12-01"))
+            self.assertEqual(receipt["edition_keys"], ["multi_model"])
             self.assertEqual(receipt["pdf_sha256"], [hashlib.sha256(path.read_bytes()).hexdigest() for path in self.args.pdf])
             self.assertEqual(confirm.call_args.kwargs["provider_receipt"], receipt)
             self.args.receipt_out = None

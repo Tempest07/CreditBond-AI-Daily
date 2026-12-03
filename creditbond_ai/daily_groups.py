@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 
 from .forecast_groups import FORMULA_RESIDUAL, GROUP_NAMES
-from .model_editions import MULTI_MODEL_EDITION
+from .model_editions import EDITION_IDENTITIES, MULTI_MODEL_EDITION
 
 
 PROBABILITIES = ("看空", "看多", "震荡")
@@ -42,12 +42,14 @@ def attach_forecast_groups(reports: list[dict], features_csv: Path, *, root: Pat
             ensembles.append(dict(edition=edition, target=target, **dates,
                                   **term["ensemble_prediction"]["probabilities"], theta_bp=thresholds[target]))
     by_edition = {r["model_edition"]["display_name"]: r for r in reports}
-    if len(by_edition) != 2 or len(term_meta) != 8 or len(members) != 24:
-        raise ValueError("日报必须同时具备两版基线的四个期限")
+    keys = {r["model_edition"]["key"] for r in reports}
+    if (keys not in ({MULTI_MODEL_EDITION}, set(EDITION_IDENTITIES)) or len(reports) != len(keys)
+            or len(term_meta) != 4 * len(keys) or len(members) != 12 * len(keys)):
+        raise ValueError("日报缺少指定版本的四个期限或基线成员")
     baseline = pd.DataFrame(ensembles)
-    detail, recent = build_period_fit(features_csv, pd.DataFrame(members), baseline.copy(), root=root)
+    detail, recent = build_period_fit(features_csv, pd.DataFrame(members), baseline.copy(), root=root, edition_keys=keys)
     for key, frame in [("baseline", baseline), ("recent_fit", recent)]:
-        if len(frame) != 8 or set(zip(frame.edition, frame.target)) != set(term_meta):
+        if len(frame) != len(term_meta) or set(zip(frame.edition, frame.target)) != set(term_meta):
             raise ValueError(f"{GROUP_NAMES[key]}的期限或版本不完整")
         for edition, rows in frame.groupby("edition", sort=False):
             report = by_edition[edition]

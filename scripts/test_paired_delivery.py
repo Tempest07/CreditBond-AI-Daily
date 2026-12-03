@@ -176,7 +176,7 @@ class SentComparisonTest(unittest.TestCase):
 
     def test_missing_exact_end_stays_pending_and_wrong_inputs_fail(self):
         with self.assertRaises(ValueError):
-            prepare_delivery(self.out,self.artifacts[:1])
+            prepare_delivery(self.out,self.artifacts[1:])
         snap=prepare_delivery(self.out,self.artifacts)
         with self.assertRaises(ValueError):
             confirm_delivery(self.out,snap,"")
@@ -237,9 +237,9 @@ class SentComparisonTest(unittest.TestCase):
         from unittest.mock import patch
         from send_daily_report_resend import write_acceptance
 
-        snap=prepare_delivery(self.out,self.artifacts)
+        snap=prepare_delivery(self.out,self.artifacts[:1])
         attachments=[{"filename":item["key"]+".pdf","content":base64.b64encode(item["pdf"].read_bytes()).decode("ascii")}
-                     for item in self.artifacts]
+                     for item in self.artifacts[:1]]
         receipt_path=self.processed/"paired_provider_offline_fixture.json"
         provider_reply={"status":200,"response":{"id":"fixture-accepted"}}
         payload={"tags":[{"name":"report_date","value":"2026_11_17"}],"attachments":attachments}
@@ -250,6 +250,7 @@ class SentComparisonTest(unittest.TestCase):
         dest=self.out/"restored_cache"
         receipt=recover_delivery(dest,prepared,receipt_path)
         self.assertEqual(receipt["snapshot"],snap)
+        self.assertEqual(receipt["acceptance"]["edition_keys"],["multi_model"])
         self.assertEqual(receipt["message_id"],"fixture-accepted")
         self.assertEqual(recover_delivery(dest,prepared,receipt_path),receipt)
         bad=json.loads(receipt_path.read_text(encoding="utf8"))
@@ -262,6 +263,28 @@ class SentComparisonTest(unittest.TestCase):
         prepared.write_text(json.dumps(changed),encoding="utf8")
         with self.assertRaisesRegex(ValueError,"实发快照"):
             recover_delivery(dest,prepared,receipt_path)
+
+    def test_new_multi_only_issue_contributes_no_single_model_samples(self):
+        paired = prepare_delivery(self.out, self.artifacts)
+        confirm_delivery(self.out, paired, "archived-paired")
+        current = prepare_delivery(self.out, self.artifacts[:1])
+        self.assertEqual(current["edition_keys"], ["multi_model"])
+        self.assertEqual(len(current["predictions"]), 12)
+        proof = dict(id="multi-only", status=200, signal_date="2026-11-17",
+                     accepted_at="2026-11-17T08:00:00+08:00", payload_sha256="a"*64,
+                     pdf_sha256=[current["artifacts"]["multi_model"]["pdf"]], edition_keys=["multi_model"])
+        for broken in (None, {k:v for k,v in proof.items() if k != "edition_keys"}, proof | {"pdf_sha256": []}):
+            with self.subTest(proof=broken), self.assertRaises(ValueError):
+                confirm_delivery(self.out, current, proof["id"], provider_receipt=broken)
+        confirm_delivery(self.out, current, proof["id"], provider_receipt=proof)
+        self.rows.append({"date":"2026-11-23", **dict.fromkeys(TARGETS.values(), 2.1)})
+        self.set_market()
+        stats = matured_summary(self.out, "2026-11-24", self.csv)
+        self.assertEqual(stats["settled_deliveries"], 2)
+        self.assertEqual(stats["editions"]["multi_model"]["baseline"]["direction_n"], 8)
+        self.assertEqual(stats["editions"]["single_model_multi_seed"]["baseline"]["direction_n"], 4)
+        self.assertEqual(stats["editions"], stats["comparable_editions"])
+        self.assertEqual([r["message_id"] for r in stats["issues"]["single_model_multi_seed"]], ["archived-paired"])
 
 
 if __name__=="__main__":
