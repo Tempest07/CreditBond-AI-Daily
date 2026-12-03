@@ -1,51 +1,29 @@
 name: Daily CreditBond AI Report
-
 on:
   workflow_dispatch:
     inputs:
-      verify_only:
-        description: "Generate and validate the multi-model report without email, deployment, or production cache writes"
-        type: boolean
-        default: true
-      attach_html:
-        description: "Also attach the accepted multi-model HTML when issuing email"
-        type: boolean
-        default: false
-      cold_start:
-        description: "Verification only: run without restoring production observation history"
-        type: boolean
-        default: false
-      settle_only:
-        description: "Check accepted forecasts against published fifth-session closing valuations only"
-        type: boolean
-        default: false
-  schedule:
-    # 07:56 Beijing every calendar day, including interbank weekend sessions.
-    - cron: "56 23 * * *"
-    # 14:15 Beijing catch-up when morning source data was unavailable.
-    - cron: "15 6 * * *"
-    # 20:35 Beijing: settle confirmed forecasts against the published H5 close.
-    - cron: "35 12 * * *"
-
+      issue:
+        description: "Send the authorized 2026-12-03 multi-model supplement from main run 47061485356"
+        required: true
+        type: string
 concurrency:
-  group: daily-creditbond-${{ github.ref }}-${{ inputs.verify_only && github.run_id || 'production' }}
+  group: reissue-scheme-b-47061485356
   cancel-in-progress: false
-
 jobs:
   daily-report:
-    if: github.event.schedule != '35 12 * * *' && !inputs.settle_only
+    if: >-
+      github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ops/reissue-scheme-b-20261203' &&
+      github.actor == 'Tempest07' && github.run_attempt == '1' && inputs.issue == '47061485356'
     runs-on: windows-latest
-    timeout-minutes: 60
+    timeout-minutes: 45
     permissions:
       contents: read
       actions: read
-
     env:
-      VERIFY_ONLY: ${{ inputs.verify_only && 'true' || 'false' }}
-      COLD_START: ${{ inputs.cold_start && 'true' || 'false' }}
-      PYTHONUTF8: "1"
-      PYTHONIOENCODING: "utf-8"
-
+      VERIFY_ONLY: 'true'
+      COLD_START: 'false'
+      PYTHONUTF8: '1'
+      PYTHONIOENCODING: utf-8
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -61,6 +39,7 @@ jobs:
             throw 'Cold start is only available in verification mode.'
           }
           $day = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd')
+          if ($day -ne '2026-12-03') { throw 'This issue has expired.' }
           $open = python -c "import sys; from datetime import date; from creditbond_ai.interbank_calendar import is_interbank_trading_day; print(int(is_interbank_trading_day(date.fromisoformat(sys.argv[1]))))" $day
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "day=$day" >> $env:GITHUB_OUTPUT
@@ -219,9 +198,6 @@ jobs:
           ATTACH_HTML: ${{ inputs.attach_html && 'true' || 'false' }}
           INNO_APP_KEY: ${{ secrets.INNO_APP_KEY }}
           INNO_APP_SECRET: ${{ secrets.INNO_APP_SECRET }}
-          RESEND_API_KEY: ${{ steps.mode.outputs.kind == 'delivery' && secrets.RESEND_API_KEY || '' }}
-          RESEND_FROM: ${{ steps.mode.outputs.kind == 'delivery' && secrets.RESEND_FROM || '' }}
-          RESEND_TO: ${{ steps.mode.outputs.kind == 'delivery' && secrets.RESEND_TO || '' }}
         run: |
           if (-not $env:INNO_APP_KEY -or -not $env:INNO_APP_SECRET) {
             throw 'Missing DM credentials.'
@@ -242,148 +218,55 @@ jobs:
           python scripts/run_cloud_daily_report.py @reportArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      # Keep the append-only market ledger across ephemeral runners, including a failed delivery retry.
-      - name: Seal forward shadow checkpoint
-        id: shadow_seal
-        if: "!cancelled() && github.ref_name == github.event.repository.default_branch && steps.shadow_prepare.outputs.ready == '1' && steps.mode.outputs.kind == 'delivery' && hashFiles('data/dm_daily_master_curve_2020/selective_shadow/ledger/selective_shadow.sqlite') != ''"
-        continue-on-error: true
+      - name: Retrieve the pinned multi-model issue from main
+        uses: actions/download-artifact@v4
+        with:
+          name: creditbond-ai-site-refresh
+          path: ${{ runner.temp }}/approved-issue
+          github-token: ${{ github.token }}
+          run-id: 47061485356
+
+      - name: Verify and stage the exact issue for the production sender
         shell: pwsh
-        env:
-          CREDITBOND_SHADOW_KEY: ${{ secrets.CREDITBOND_SHADOW_KEY }}
-        run: python scripts/selective_shadow_state.py seal --out-dir data/dm_daily_master_curve_2020 --snapshot "${{ runner.temp }}/shadow-state.sealed"
-
-      - name: Preserve encrypted forward shadow checkpoint
-        if: "!cancelled() && steps.shadow_seal.outcome == 'success'"
-        uses: actions/upload-artifact@v4
-        continue-on-error: true
-        with:
-          name: creditbond-shadow-state-v1-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/shadow-state.sealed
-          if-no-files-found: error
-          retention-days: 90
-
-      # An exact journal-key hit is a completed production delivery for this Beijing date.
-      - name: Save previous-close report journals
-        if: steps.report.outcome == 'success' && steps.mode.outputs.kind == 'delivery'
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            data/dm_daily_master_curve_2020/reports_multi_model/dm-previous-close-v2
-            data/dm_daily_master_curve_2020/reports_single_model_multi_seed/dm-previous-close-v2
-          key: ${{ steps.journals.outputs.cache-primary-key }}
-
-      - name: Upload validated report artifacts
-        if: steps.report.outcome == 'success'
-        uses: actions/upload-artifact@v4
-        with:
-          name: ${{ steps.mode.outputs.kind == 'delivery' && 'creditbond-ai-daily-report' || format('creditbond-ai-{0}', steps.mode.outputs.kind) }}
-          if-no-files-found: error
-          path: |
-            data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.html
-            data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.json
-            data/dm_daily_master_curve_2020/reports_multi_model/email_charts/*.png
-            data/dm_daily_master_curve_2020/processed/canonical_input_gate.json
-            data/dm_daily_master_curve_2020/processed/previous_close_live_gate.json
-            data/dm_daily_master_curve_2020/processed/previous_close_delivery.json
-            data/dm_daily_master_curve_2020/processed/paired_delivery_prepared.json
-            data/dm_daily_master_curve_2020/processed/paired_provider_*.json
-            data/dm_daily_master_curve_2020/reports_multi_model/dm-previous-close-v2/paired_h5/**
-            data/dm_daily_master_curve_2020/processed/dm_features_canonical_audit.json
-            output/daily_reports/creditbond_ai_daily_${{ steps.session.outputs.day }}_multi_model.pdf
-            output/site/**
-
-      - name: Preserve attempted delivery evidence after a failure
-        if: failure() && steps.mode.outputs.kind == 'delivery' && hashFiles('data/dm_daily_master_curve_2020/processed/paired_delivery_prepared.json') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: creditbond-delivery-recovery-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            data/dm_daily_master_curve_2020/processed/paired_delivery_prepared.json
-            data/dm_daily_master_curve_2020/processed/paired_provider_*.json
-            data/dm_daily_master_curve_2020/processed/previous_close_delivery.json
-            data/dm_daily_master_curve_2020/processed/previous_close_live_gate.json
-            data/dm_daily_master_curve_2020/reports_multi_model/dm-previous-close-v2/paired_h5/**
-            data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.json
-            data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.html
-            data/dm_daily_master_curve_2020/reports_multi_model/email_charts/*.png
-            output/daily_reports/creditbond_ai_daily_${{ steps.session.outputs.day }}_multi_model.pdf
-
-      - name: Deploy Cloudflare Pages
-        if: steps.report.outcome == 'success' && env.VERIFY_ONLY != 'true'
-        shell: pwsh
-        env:
-          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
-          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          if ($env:CLOUDFLARE_API_TOKEN -and $env:CLOUDFLARE_ACCOUNT_ID) {
-            npx wrangler@latest pages deploy output/site --project-name creditbond-ai-daily --branch main
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Write-Host 'Cloudflare deployment is not configured.'
+          $data = Join-Path $env:RUNNER_TEMP 'approved-issue/data/dm_daily_master_curve_2020'
+          $manifest = Join-Path $data 'processed/previous_close_delivery.json'
+          if ((Get-FileHash -LiteralPath $manifest).Hash -ne '1528C7F6DC8FE66E402A60DD392F619A73F1E6FB88933DAB868402BDF261C1E6') {
+            throw 'Delivery receipt differs from the authorized main artifact.'
           }
+          $accepted = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
+          foreach ($key in 'scatter','drivers','curve') {
+            $chart = Join-Path $data "reports_multi_model/email_charts/email_chart_${key}.png"
+            if ((Get-FileHash -LiteralPath $chart -ErrorAction Stop).Hash -ne $accepted.email_charts.$key) { throw "Wrong image: $key" }
+          }
+          $canonical = 'data/dm_daily_master_curve_2020/processed/dm_features_latest.csv'
+          if ((Get-FileHash -LiteralPath $canonical).Hash -ne $accepted.features_sha256) { throw 'Canonical digest differs.' }
+          Copy-Item -LiteralPath $canonical -Destination (Join-Path $data 'processed/dm_features_latest.csv')
 
-      - name: Capture today's seven macro series for subsequent reports
-        id: macro_capture
-        if: "!cancelled() && (steps.report.outcome == 'success' || (steps.mode.outputs.kind == 'already-delivered' && steps.observations.outputs.cache-matched-key != ''))"
+      - name: Issue the approved PDF and three inline charts once
         shell: pwsh
         env:
-          INNO_APP_KEY: ${{ secrets.INNO_APP_KEY }}
-          INNO_APP_SECRET: ${{ secrets.INNO_APP_SECRET }}
-          REPORT_DAY: ${{ steps.session.outputs.day }}
-        run: python scripts/capture_current_macros.py $env:REPORT_DAY data/dm_daily_master_curve_2020/processed
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          RESEND_FROM: ${{ secrets.RESEND_FROM }}
+          RESEND_TO: ${{ secrets.RESEND_TO }}
+          CREDITBOND_REISSUE_MAIN_RUN: '47061485356'
+        run: |
+          $bundle = Join-Path $env:RUNNER_TEMP 'approved-issue'
+          $report = Join-Path $bundle 'data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report'
+          $pdf = Join-Path $bundle 'output/daily_reports/creditbond_ai_daily_2026-12-03_multi_model.pdf'
+          $receipt = Join-Path $env:RUNNER_TEMP 'reissue-scheme-b-receipt.json'
+          $sendArgs = @('--subject','【新版补发】信用债策略日报 · 多模型版 2026-12-03（估值截至2026-12-02）',
+                        '--receipt-out',$receipt,'--json-report',"$report.json",'--edition-json',"$report.json",
+                        '--report',"$report.html",'--pdf',$pdf)
+          python scripts/send_daily_report_resend.py @sendArgs *> (Join-Path $env:RUNNER_TEMP 'private-send.log')
+          if ($LASTEXITCODE -ne 0) { throw 'Sender failed. Check the provider receipt before any retry.' }
+          $proof = Get-Content -Raw -LiteralPath $receipt | ConvertFrom-Json
+          Write-Host "Accepted $($proof.signal_date), HTTP $($proof.status), message $($proof.id)."
 
-      - name: Save canonical observation state
-        if: "!cancelled() && env.VERIFY_ONLY != 'true' && (steps.report.outcome == 'success' || (steps.mode.outputs.kind == 'already-delivered' && steps.observations.outputs.cache-matched-key != '' && (steps.macro_capture.outcome == 'success' || steps.macro_capture.outcome == 'failure')))"
-        uses: actions/cache/save@v4
-        with:
-          path: |
-            data/dm_daily_master_curve_2020/raw
-            data/dm_daily_master_curve_2020/processed/dm_observation_versions.sqlite
-          key: ${{ steps.observations.outputs.cache-primary-key }}
-
-      - name: Archive macro receipt times
-        if: "!cancelled() && steps.macro_capture.outcome == 'success'"
+      - name: Preserve the separate provider receipt
+        if: always() && !cancelled()
         uses: actions/upload-artifact@v4
         with:
-          name: creditbond-macro-receipt-times
-          path: data/dm_daily_master_curve_2020/processed/current_macro_capture.json
-          if-no-files-found: error
-
-  settle-at-close:
-    if: github.event.schedule == '35 12 * * *' || inputs.settle_only
-    runs-on: windows-latest
-    timeout-minutes: 35
-    permissions:
-      contents: read
-      actions: read
-    env:
-      PYTHONUTF8: "1"
-      PYTHONIOENCODING: "utf-8"
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-      - name: Install closing valuation dependencies
-        shell: pwsh
-        run: |
-          python -m pip install --disable-pip-version-check "pandas>=2.1,<3" references/dm_api/dm_quant_api_client-0.2.3-py3-none-any.whl
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Recover accepted emails and previous H5 closes
-        shell: pwsh
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          $day = [DateTimeOffset]::UtcNow.ToOffset([TimeSpan]::FromHours(8)).ToString('yyyy-MM-dd')
-          python -m creditbond_ai.accepted_archives --out-dir data/dm_daily_master_curve_2020 --day $day
-      - name: Settle accepted forecasts from actual DM closing prices
-        shell: pwsh
-        env:
-          INNO_APP_KEY: ${{ secrets.INNO_APP_KEY }}
-          INNO_APP_SECRET: ${{ secrets.INNO_APP_SECRET }}
-        run: python -m creditbond_ai.closeout --out-dir data/dm_daily_master_curve_2020 --archive output/close_archive
-      - uses: actions/upload-artifact@v4
-        with:
-          name: ${{ inputs.verify_only && 'creditbond-h5-close-verification' || 'creditbond-h5-close' }}
-          path: output/close_archive/
-          if-no-files-found: error
+          name: creditbond-scheme-b-supplement-47061485356
+          path: ${{ runner.temp }}/reissue-scheme-b-receipt.json
+          if-no-files-found: warn
