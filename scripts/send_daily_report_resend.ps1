@@ -1,10 +1,11 @@
 param(
-    [string]$To = "yuweiqian@cib.com.cn",
+    [string]$To = "",
     [string]$Report = "",
     [string]$JsonReport = "",
     [string[]]$Pdf = @(),
     [string]$Subject = "",
     [switch]$DryRun,
+    [switch]$AttachHtml,
     [string]$DataDir = "data\dm_daily_master_curve_2020",
     [string]$PdfDir = "output\daily_reports",
     [string[]]$EditionJson = @(),
@@ -16,9 +17,8 @@ $Root = Resolve-Path (Join-Path $PSScriptRoot "..")
 Set-Location $Root
 
 $manifest = Get-Content -LiteralPath "configs\production_models.json" -Encoding UTF8 -Raw | ConvertFrom-Json
-$editions = @($manifest.editions)
-$primary = @($editions | Where-Object { $_.key -eq $manifest.email_primary })
-if ($editions.Count -ne 2 -or $primary.Count -ne 1) { throw "Expected exactly two configured report editions." }
+$primary = @($manifest.editions | Where-Object { $_.key -eq "multi_model" })
+if ($primary.Count -ne 1) { throw "Expected one configured multi-model report edition." }
 if (-not $JsonReport) {
     $JsonReport = Join-Path (Join-Path $DataDir $primary[0].report_dir) "daily_dm_update_report.json"
 }
@@ -27,15 +27,13 @@ if (-not (Test-Path -LiteralPath $JsonReport -PathType Leaf)) { throw "Missing p
 $issue = (Get-Content -LiteralPath $JsonReport -Encoding UTF8 -Raw | ConvertFrom-Json).signal_date
 if (-not $issue) { throw "The selected report has no previous-close issue date." }
 if (-not $EditionJson.Count) {
-    $EditionJson = @($editions | ForEach-Object {
-        Join-Path (Join-Path $DataDir $_.report_dir) "daily_dm_update_report.json"
-    })
+    $EditionJson = @($JsonReport)
 }
 if (-not $Pdf.Count) {
-    $Pdf = @($editions | ForEach-Object { Join-Path $PdfDir "creditbond_ai_daily_${issue}_$($_.key).pdf" })
+    $Pdf = @(Join-Path $PdfDir "creditbond_ai_daily_${issue}_multi_model.pdf")
 }
-if ($EditionJson.Count -ne 2 -or $Pdf.Count -ne 2) {
-    throw "One email requires both accepted edition JSONs and both accepted PDFs."
+if ($EditionJson.Count -ne 1 -or $Pdf.Count -ne 1) {
+    throw "Expected one accepted multi-model JSON and PDF."
 }
 foreach ($path in (@($Report) + $EditionJson + $Pdf)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing accepted report artifact: $path" }
@@ -43,6 +41,9 @@ foreach ($path in (@($Report) + $EditionJson + $Pdf)) {
 
 $CredentialScript = Join-Path $PSScriptRoot "set_resend_credentials.local.ps1"
 if (Test-Path -LiteralPath $CredentialScript) { . $CredentialScript }
+if (-not $DryRun -and [string]::IsNullOrWhiteSpace($env:RESEND_TO)) {
+    throw "Set RESEND_TO before sending the daily report."
+}
 if (-not $DryRun -and (-not $env:RESEND_API_KEY -or $env:RESEND_API_KEY -like "*xxxxxxxx*")) {
     throw "Set RESEND_API_KEY in the environment or scripts\set_resend_credentials.local.ps1."
 }
@@ -52,10 +53,12 @@ if (-not $sender -or $sender -like "*your-verified-domain*") {
     else { throw "Set RESEND_FROM in the environment or scripts\set_resend_credentials.local.ps1." }
 }
 
-$ArgsList = @("scripts\send_daily_report_resend.py", "--to", $To, "--from-email", $sender,
+$ArgsList = @("scripts\send_daily_report_resend.py", "--from-email", $sender,
               "--json-report", $JsonReport, "--report", $Report)
 foreach ($json in $EditionJson) { $ArgsList += @("--edition-json", $json) }
 foreach ($file in $Pdf) { $ArgsList += @("--pdf", $file) }
+if ($To) { $ArgsList += @("--to", $To) }
+if ($AttachHtml) { $ArgsList += "--attach-html" }
 if ($Subject) { $ArgsList += @("--subject", $Subject) }
 if ($ReceiptOut) { $ArgsList += @("--receipt-out", $ReceiptOut) }
 if ($DryRun) { $ArgsList += "--dry-run" }

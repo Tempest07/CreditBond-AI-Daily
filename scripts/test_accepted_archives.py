@@ -1,4 +1,5 @@
 from io import BytesIO
+from copy import deepcopy
 import json
 from pathlib import Path
 import sys
@@ -11,7 +12,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).absolute().parents[1]))
 from creditbond_ai import accepted_archives as archive
-from creditbond_ai.forecast_groups import COMMON_GROUPS
+from creditbond_ai.forecast_groups import COMMON_GROUPS, FORMULA_RESIDUAL
 from creditbond_ai.paired_delivery import TARGETS, _encode, _hash, _journal, _settlement, delivery_entry
 
 
@@ -58,6 +59,37 @@ class ArchiveRecoveryTest(unittest.TestCase):
         archive.merge_archive(self.zip(self.records),self.out,full=True)
         self.assertEqual(len(list((_journal(self.out)/"deliveries").iterdir())),1)
         self.assertEqual(json.loads((_journal(self.out)/"settlements"/self.name).read_bytes()),self.settled)
+
+    def test_single_edition_archive_requires_proof_and_complete_third_group(self):
+        single = deepcopy(self.snapshot)
+        single["edition_keys"] = ["multi_model"]
+        del single["artifacts"]["single_model_multi_seed"]
+        single["predictions"] = [r for r in single["predictions"] if r["edition"] == "multi_model"]
+        single["predictions"] += [r | {"group":FORMULA_RESIDUAL}
+                                  for r in single["predictions"] if r["group"] == "baseline"]
+        def prepared(snapshot):
+            unsigned = {k:v for k,v in snapshot.items() if k != "prepared_sha256"}
+            return unsigned | {"prepared_sha256": _hash(_encode(unsigned))}
+        single = prepared(single)
+        accepted = self.provider | {"id": "current", "edition_keys": ["multi_model"], "pdf_sha256": ["a"*64]}
+        def records(snapshot, receipt):
+            return {"processed/paired_delivery_prepared.json":snapshot, "processed/paired_provider_ab12.json":receipt}
+        markerless = {k:v for k,v in single.items() if k != "edition_keys"}
+        for snapshot, receipt in (
+                (prepared(markerless), {k:v for k,v in accepted.items() if k != "edition_keys"}),
+                (prepared(single | {"predictions":single["predictions"][:-4]}), accepted),
+                (single, accepted | {"pdf_sha256": self.provider["pdf_sha256"]})):
+            with self.subTest(snapshot=snapshot.keys(), receipt=receipt["id"]), self.assertRaises(ValueError):
+                archive.merge_archive(self.zip(records(snapshot, receipt)), self.out, full=False)
+            self.assertFalse(_journal(self.out).exists())
+        original = {k:v for k,v in self.records.items() if k.startswith(archive.JOURNAL)}
+        archive.merge_archive(self.zip(original | records(single, accepted)), self.out, full=True)
+        name = _hash(b"current") + ".json"
+        entry = json.loads((_journal(self.out)/"deliveries"/name).read_bytes())
+        score = self.score(entry)
+        archive.merge_close_archive(self.close_zip({self.name:self.settled, name:score}), self.out)
+        self.assertEqual(len(score["rows"]), 12)
+        self.assertEqual(json.loads((_journal(self.out)/"settlements"/self.name).read_bytes()), self.settled)
 
     def test_corrupt_receipt_or_settlement_rejected_before_import(self):
         for slot, replacement in [

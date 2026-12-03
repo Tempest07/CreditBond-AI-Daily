@@ -9,3 +9,4 @@ gmssl>=3.2
 reportlab>=4.0
 pypdf>=5,<7
 cryptography>=42
+playwright>=1.51,<2

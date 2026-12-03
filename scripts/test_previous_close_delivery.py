@@ -8,6 +8,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from pypdf import PdfWriter
+
 sys.path.insert(0, str(Path(__file__).absolute().parent))
 import run_cloud_daily_report as cloud
 import send_daily_report_resend as sender
@@ -69,12 +71,15 @@ class PreviousCloseDelivery(unittest.TestCase):
             json_path, html, pdf = (reports / name for name in ("report.json", "report.html", "report.pdf"))
             clock.now.return_value = datetime(2026, 11, 30, 8, tzinfo=timezone(timedelta(hours=8)))
             day = "2026-11-30"
-            report = {"signal_date": day, "valuation_date": "2026-11-27", "features_sha256": "test-hash"}
+            report = {"model_edition": {"key": "multi_model"}, "signal_date": day, "valuation_date": "2026-11-27", "features_sha256": "test-hash"}
             json_path.write_text(json.dumps(report), encoding="utf8")
             html.write_text("report", encoding="utf8")
-            pdf.write_bytes(b"verified pdf")
+            writer = PdfWriter()
+            for _ in range(2):
+                writer.add_blank_page(595.28, 841.89)
+            writer.write(pdf)
             edition = {path.suffix[1:]: hashlib.sha256(path.read_bytes()).hexdigest() for path in (json_path, html, pdf)}
-            receipt = {**report, "editions": [edition, {k: "other-edition" for k in edition}]}
+            receipt = {**report, "edition_keys": ["multi_model"], "editions": [edition]}
             (state / "previous_close_delivery.json").write_text(json.dumps(receipt), encoding="utf8")
             live = {**report, "passed": True, "observation_store_compared": True, "feature_spec_version": "dm-previous-close-v2"}
             (state / "previous_close_live_gate.json").write_text(json.dumps(live), encoding="utf8")

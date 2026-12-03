@@ -6,6 +6,7 @@ import html
 import json
 import shutil
 import sys
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 from daily_report_utils import (
@@ -24,11 +25,11 @@ from daily_report_utils import (
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from creditbond_ai.forecast_comparison_view import STYLE, check_edition_html, checked_editions, comparison_section, edition_key
-from creditbond_ai.model_editions import EDITION_IDENTITIES
+from creditbond_ai.model_editions import EDITION_IDENTITIES, MULTI_MODEL_EDITION, SINGLE_MODEL_MULTI_SEED_EDITION
 
 
-DEFAULT_JSON = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.json"
-DEFAULT_HTML = "data/dm_daily_master_curve_2020/reports/daily_dm_update_report.html"
+DEFAULT_JSON = "data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.json"
+DEFAULT_HTML = "data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.html"
 
 
 def parse_args() -> argparse.Namespace:
@@ -37,7 +38,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--html-report", default=DEFAULT_HTML)
     parser.add_argument("--pdf", default="")
     parser.add_argument("--edition-files", metavar=("JSON", "HTML", "PDF"), nargs=3, action="append", default=[],
-                        help="Accepted files for an edition; supply once for each of the two editions.")
+                        help="Accepted JSON, HTML and PDF for the published edition.")
     parser.add_argument("--out-dir", default="output/site")
     return parser.parse_args()
 
@@ -81,7 +82,7 @@ def build_index(report: dict, has_pdf: bool) -> str:
             </tr>
             """
         )
-    pdf_link = '<a class="button" href="latest/report.pdf">下载 PDF</a>' if has_pdf else ""
+    pdf_link = '<a class="button" href="report.pdf">下载 PDF</a>' if has_pdf else ""
     return f"""<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -137,9 +138,9 @@ def build_index(report: dict, has_pdf: bool) -> str:
   </header>
   <main class="wrap">
     <div class="actions">
-      <a class="button" href="latest/report.html">打开完整 HTML 日报</a>
+      <a class="button" href="report.html">打开完整 HTML 日报</a>
       {pdf_link}
-      <a class="button" href="latest/report.json">查看 JSON</a>
+      <a class="button" href="report.json">查看 JSON</a>
     </div>
     <section>
       <h2>{html.escape(date_text)} 四期限信号</h2>
@@ -156,103 +157,124 @@ def build_index(report: dict, has_pdf: bool) -> str:
 """
 
 
-def publish_editions(args, primary, primary_files, out_dir, date_text):
-    editions = {}
-    objects = []
-    for bundle in args.edition_files:
-        paths = dict(zip(("json", "html", "pdf"), map(resolve_path, bundle)))
-        obj = load_report(paths["json"])
-        key = edition_key(obj)
-        check_edition_html(paths["html"].read_text(encoding="utf8"), obj)
-        hashes = {kind: hashlib.sha256(path.read_bytes()).hexdigest() for kind, path in paths.items()}
-        editions[key] = (paths, hashes)
-        objects.append(obj)
-    reports = checked_editions(objects, primary)
-    main_key = edition_key(primary)
-    if not all(primary_files[kind] and
-               hashlib.sha256(primary_files[kind].read_bytes()).hexdigest() == editions[main_key][1][kind]
-               for kind in ("json", "html", "pdf")):
-        raise ValueError("站点默认入口与主架构的原件不一致。")
-    receipt = primary_files["json"].parent.parent / "processed" / "previous_close_delivery.json"
-    if receipt.exists():
-        accepted = load_report(receipt)
-        if (accepted.get("signal_date") != date_text or accepted.get("features_sha256") != primary["features_sha256"]
-                or any(not any(all(entry.get(k) == v for k, v in hashes.items()) for entry in accepted["editions"])
-                       for _, hashes in editions.values())):
-            raise ValueError("站点原件的日期或哈希与双版验收回执不符。")
-
-    archive = {"signal_date": date_text, "valuation_date": primary["valuation_date"],
-               "evaluation_end_date": primary["evaluation_end_date"], "features_sha256": primary["features_sha256"],
-               "primary": main_key, "editions": {}}
+def edition_index(reports, archive, prefix):
+    date_text = archive["signal_date"]
     links = []
     for obj in reports:
         key = edition_key(obj)
         name = EDITION_IDENTITIES[key][0]
-        paths, hashes = editions[key]
-        targets = {kind: f"{key}/report.{kind}" for kind in paths}
-        archive["editions"][key] = {"display_name": name, "files": targets, "sha256": hashes}
-        actions = " · ".join(f'<a href="latest/{targets[kind]}">{label}</a>'
+        targets = archive["editions"][key]["files"]
+        actions = " · ".join(f'<a href="{prefix}{targets[kind]}">{label}</a>'
                              for kind, label in (("html", "完整日报"), ("pdf", "PDF"), ("json", "预测 JSON")))
         links.append(f"<p><strong>{name}</strong>　{actions}</p>")
-    for directory in (out_dir / "latest", out_dir / "history" / date_text):
-        directory.mkdir(parents=True, exist_ok=True)
-        for key, (paths, _) in editions.items():
-            for kind, path in paths.items():
-                copy_if_exists(path, directory / archive["editions"][key]["files"][kind])
-        for kind, path in primary_files.items():
-            copy_if_exists(path, directory / f"report.{kind}")
-        (directory / "editions.json").write_text(json.dumps(archive, ensure_ascii=False, indent=2), encoding="utf8")
-    manifest = {"date": date_text, "latest_html": "latest/report.html", "latest_pdf": "latest/report.pdf",
-                "latest_json": "latest/report.json", "editions_manifest": "latest/editions.json",
-                "archive_manifest": f"history/{date_text}/editions.json"}
-    (out_dir / "site_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf8")
-    page = f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+    return f"""<!doctype html><html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>信用债 AI 日报 · {html.escape(date_text)}</title>{STYLE}
 <style>body{{margin:auto;max-width:1000px;padding:15px;color:#182f40;font-family:"Microsoft YaHei",sans-serif}}a{{color:#155b83}}h1{{font-size:1.6rem}}nav{{padding-left:10px}}</style>
 </head><body><h1>{html.escape(date_text)} 信用债 AI 日报</h1><nav>{''.join(links)}</nav>
 <main>{comparison_section(reports)}</main></body></html>"""
-    (out_dir / "index.html").write_text(page, encoding="utf8")
+
+
+def publish_editions(args, primary, primary_files, out_dir, date_text):
+    editions = {}
+    objects = []
+    # The roster is declared by the acceptance receipt, not inferred from available files.
+    receipt_path = primary_files["json"].parent.parent / "processed" / "previous_close_delivery.json"
+    accepted = load_report(receipt_path) if receipt_path.is_file() else None
+    current = accepted is not None and "edition_keys" in accepted
+    if date.fromisoformat(date_text) >= datetime.now(timezone(timedelta(hours=8))).date() and not current:
+        raise ValueError("当期站点发布需要多模型版验收回执。")
+    if current and accepted["edition_keys"] != [MULTI_MODEL_EDITION]:
+        raise ValueError("站点验收回执的当期版本清单无效。")
+    bundles = args.edition_files
+    if current and not bundles and primary_files["pdf"]:
+        bundles = [(primary_files["json"], primary_files["html"], primary_files["pdf"])]
+    for bundle in bundles:
+        paths = dict(zip(("json", "html", "pdf"), map(resolve_path, bundle), strict=True))
+        content = {kind: path.read_bytes() for kind, path in paths.items()}
+        obj = json.loads(content["json"])
+        key = edition_key(obj)
+        check_edition_html(content["html"].decode("utf8"), obj)
+        hashes = {kind: hashlib.sha256(data).hexdigest() for kind, data in content.items()}
+        editions[key] = (content, hashes)
+        objects.append(obj)
+    reports = checked_editions(objects, primary, require_current=current)
+    main_key = edition_key(primary)
+    if any(not path or path.read_bytes() != editions[main_key][0][kind] for kind, path in primary_files.items()):
+        raise ValueError("站点默认入口与主架构的原件不一致。")
+    if accepted is not None:
+        entries = accepted.get("editions", [])
+        if (accepted.get("signal_date") != date_text or accepted.get("valuation_date") != primary["valuation_date"]
+                or accepted.get("features_sha256") != primary["features_sha256"] or len(entries) != len(reports)
+                or any(hashes not in entries for _, hashes in editions.values())):
+            raise ValueError("站点原件的日期或哈希与验收回执不符。")
+
+    archive = {"signal_date": date_text, "valuation_date": primary["valuation_date"],
+               "evaluation_end_date": primary["evaluation_end_date"], "features_sha256": primary["features_sha256"],
+               "primary": main_key, "editions": {}}
+    for key, (content, hashes) in editions.items():
+        targets = {kind: f"{key}/report.{kind}" for kind in content}
+        archive["editions"][key] = {"display_name": EDITION_IDENTITIES[key][0], "files": targets, "sha256": hashes}
+    latest = out_dir / "latest"
+    history = out_dir / "history" / date_text
+    prior = history / "editions.json"
+    same_archive = not prior.exists() or load_report(prior) == archive
+    if not current and not same_archive:
+        raise ValueError("历史导入与同日已签发的站点归档不符。")
+    directories = [history] if same_archive else []
+    # An archive import never promotes a retired edition or rolls the current site back.
+    site_manifest = out_dir / "site_manifest.json"
+    promote = current and (not site_manifest.exists() or
+                           date.fromisoformat(load_report(site_manifest)["date"]) <= date.fromisoformat(date_text))
+    if promote:
+        directories.append(latest)
+    for directory in directories:
+        directory.mkdir(parents=True, exist_ok=True)
+        for key, (content, _) in editions.items():
+            edition_dir = directory / key
+            edition_dir.mkdir(exist_ok=True)
+            for kind, data in content.items():
+                (edition_dir / f"report.{kind}").write_bytes(data)
+        for kind, data in editions[main_key][0].items():
+            (directory / f"report.{kind}").write_bytes(data)
+        (directory / "editions.json").write_text(json.dumps(archive, ensure_ascii=False, indent=2), encoding="utf8")
+    if history in directories:
+        (history / "index.html").write_text(edition_index(reports, archive, ""), encoding="utf8")
+    if not promote:
+        return
+    for kind in ("html", "pdf", "json"):
+        (latest / SINGLE_MODEL_MULTI_SEED_EDITION / f"report.{kind}").unlink(missing_ok=True)
+    manifest = {"date": date_text, "latest_html": "latest/report.html", "latest_pdf": "latest/report.pdf",
+                "latest_json": "latest/report.json", "editions_manifest": "latest/editions.json",
+                "archive_manifest": f"history/{date_text}/editions.json"}
+    (out_dir / "site_manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf8")
+    (out_dir / "index.html").write_text(edition_index(reports, archive, "latest/"), encoding="utf8")
 
 
 def main() -> int:
     args = parse_args()
     report = load_report(args.json_report)
-    date_text = report_date(report) or "latest"
+    date_text = report_date(report)
     out_dir = resolve_path(args.out_dir)
     html_report = resolve_path(args.html_report)
     json_report = resolve_path(args.json_report)
     pdf = resolve_path(args.pdf) if args.pdf else None
     if args.edition_files or "forecast_groups" in report:
+        if not report.get("forecast_groups"):
+            raise ValueError("站点日报缺少已验收的模型组。")
         publish_editions(args, report, {"json": json_report, "html": html_report, "pdf": pdf}, out_dir, date_text)
         print(out_dir)
         return 0
 
-    latest_dir = out_dir / "latest"
+    # Older, ungrouped exports remain available by date. They cannot replace a live
+    # index, the latest publication or a signed historical edition.
     history_dir = out_dir / "history" / date_text
-    copy_if_exists(html_report, latest_dir / "report.html")
-    copy_if_exists(json_report, latest_dir / "report.json")
+    if (date.fromisoformat(date_text) >= datetime.now(timezone(timedelta(hours=8))).date()
+            or (history_dir / "editions.json").exists()):
+        raise ValueError("无模型组历史报告不能覆盖当前日报或已验收的版本归档。")
     copy_if_exists(html_report, history_dir / "report.html")
     copy_if_exists(json_report, history_dir / "report.json")
-    has_pdf = bool(pdf and pdf.exists())
-    if pdf and pdf.exists():
-        copy_if_exists(pdf, latest_dir / "report.pdf")
-        copy_if_exists(pdf, history_dir / "report.pdf")
-
-    out_dir.mkdir(parents=True, exist_ok=True)
-    (out_dir / "index.html").write_text(build_index(report, has_pdf), encoding="utf-8")
-    (out_dir / "site_manifest.json").write_text(
-        json.dumps(
-            {
-                "date": date_text,
-                "latest_html": "latest/report.html",
-                "latest_json": "latest/report.json",
-                "latest_pdf": "latest/report.pdf" if has_pdf else "",
-            },
-            ensure_ascii=False,
-            indent=2,
-        ),
-        encoding="utf-8",
-    )
+    has_pdf = bool(pdf and copy_if_exists(pdf, history_dir / "report.pdf"))
+    (history_dir / "index.html").write_text(build_index(report, has_pdf), encoding="utf8")
     print(out_dir)
     return 0
 

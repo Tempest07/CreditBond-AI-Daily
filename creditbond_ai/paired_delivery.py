@@ -16,7 +16,7 @@ import pandas as pd
 from .daily_reflection import LABELS, PREVIOUS_CLOSE_SPEC, _report_dates
 from .forecast_groups import COMMON_GROUPS, GROUP_NAMES, groups_for_edition
 from .interbank_calendar import interbank_session_offset, is_interbank_trading_day, previous_interbank_trading_day
-from .model_editions import EDITION_IDENTITIES
+from .model_editions import EDITION_IDENTITIES, MULTI_MODEL_EDITION
 
 
 GROUPS = COMMON_GROUPS  # original shared groups, kept for existing imports
@@ -110,7 +110,7 @@ def prepare_delivery(out_dir, artifacts):
             day = dates["signal_date"]
             prices, gate = _market(out_dir,day,Path(out_dir)/"processed/dm_features_latest.csv",None)
         if dates["signal_date"]!=day or report.get("features_sha256")!=gate["features_sha256"]:
-            raise ValueError("两份实发日报须使用同一发报日和标准输入")
+            raise ValueError("实发日报须使用同一发报日和标准输入")
         hashes[edition] = {"json": _hash(content), **{k: _hash(Path(item[k]).read_bytes()) for k in ("html","pdf")}}
         groups = report["forecast_groups"]
         expected = groups_for_edition(edition)
@@ -133,15 +133,40 @@ def prepare_delivery(out_dir, artifacts):
                 predictions.append(dict(edition=edition,group=name,tenor=tenor,target_col=col,theta_bp=theta,
                                         probabilities=prob,direction=direction,
                                         start_yield_pct=_value(prices.at[dates["valuation_date"],col])))
-    if set(hashes)!=set(EDITION_IDENTITIES):
-        raise ValueError("同一封邮件必须包含两个完整模型版本")
+    if set(hashes) not in ({MULTI_MODEL_EDITION}, set(EDITION_IDENTITIES)):
+        raise ValueError("实发快照必须包含完整多模型版")
     snapshot=dict(feature_spec_version=PREVIOUS_CLOSE_SPEC,signal_date=day,valuation_date=dates["valuation_date"],
                   evaluation_end_date=dates["evaluation_end_date"],features_sha256=gate["features_sha256"],
                   artifacts=hashes,predictions=sorted(predictions,key=lambda r:(r["edition"],r["group"],r["tenor"])))
+    if set(hashes) == {MULTI_MODEL_EDITION}:
+        snapshot["edition_keys"] = [MULTI_MODEL_EDITION]
     snapshot["prepared_sha256"]=_hash(_encode(snapshot))
     prepared=Path(out_dir)/"processed"/"paired_delivery_prepared.json"
     _store(prepared,snapshot,replace=True)
     return snapshot
+
+
+def _snapshot_editions(snapshot):
+    # Unmarked archived receipts were always paired, even before the third group was introduced.
+    if "edition_keys" not in snapshot:
+        editions = tuple(EDITION_IDENTITIES)
+    elif snapshot["edition_keys"] == [MULTI_MODEL_EDITION]:
+        editions = (MULTI_MODEL_EDITION,)
+    else:
+        raise ValueError("实发快照的模型版本清单无效")
+    if set(snapshot["artifacts"]) != set(editions):
+        raise ValueError("实发快照的附件与模型版本清单不一致")
+    return editions
+
+
+def _validate_roster(rows, editions):
+    observed = {(r["edition"], r["group"], r["tenor"]) for r in rows}
+    expected = {(ed, group, tenor) for ed in editions for group in groups_for_edition(ed) for tenor in TARGETS}
+    if len(rows) == len(observed) and observed == expected:
+        return
+    if len(editions) == 2 and len(rows) == len(observed) and observed == {r for r in expected if r[1] in COMMON_GROUPS}:
+        return
+    raise ValueError("实发记录的架构、模型组或四个期限不完整或重复")
 
 
 def delivery_entry(snapshot, message_id, provider_receipt=None):
@@ -150,6 +175,10 @@ def delivery_entry(snapshot, message_id, provider_receipt=None):
         raise ValueError("实发记录缺少邮件服务商确认的消息ID")
     if snapshot.get("prepared_sha256")!=_hash(_encode({k:v for k,v in snapshot.items() if k!="prepared_sha256"})):
         raise ValueError("实发快照与发送前固定的内容不一致")
+    editions = _snapshot_editions(snapshot)
+    _validate_roster(snapshot["predictions"], editions)
+    if len(editions) == 1 and provider_receipt is None:
+        raise ValueError("多模型版实发须提供服务商受理回执")
     digest = _hash(_encode(snapshot))
     entry = dict(provider="resend",message_id=message_id,snapshot_sha256=digest,
                  confirmed_at_utc=datetime.now(timezone.utc).isoformat(),snapshot=snapshot)
@@ -162,10 +191,13 @@ def delivery_entry(snapshot, message_id, provider_receipt=None):
                 or not isinstance(payload_hash,str) or len(payload_hash)!=64
                 or any(c not in "0123456789abcdef" for c in payload_hash)):
             raise ValueError("邮件回执的状态、发报日、消息ID或发送内容哈希无效")
-        if "pdf_sha256" in provider_receipt and sorted(provider_receipt["pdf_sha256"])!=sorted(
-                artifact["pdf"] for artifact in snapshot["artifacts"].values()):
-            raise ValueError("邮件服务商接收的附件与两个模型版本的PDF不一致")
-        fields=["id","status","signal_date","accepted_at","payload_sha256","pdf_sha256"]
+        if provider_receipt.get("edition_keys") != snapshot.get("edition_keys"):
+            raise ValueError("服务商附件回执与发送前快照的模型版本不一致")
+        pdfs = provider_receipt.get("pdf_sha256")
+        if pdfs is not None or len(editions) == 1:
+            if not isinstance(pdfs, list) or sorted(pdfs) != sorted(snapshot["artifacts"][ed]["pdf"] for ed in editions):
+                raise ValueError("邮件服务商接收的附件与实发PDF不一致")
+        fields=["id","status","signal_date","accepted_at","payload_sha256","pdf_sha256","edition_keys"]
         entry["acceptance"]={k:provider_receipt[k] for k in fields if k in provider_receipt}
     return entry
 
@@ -187,8 +219,8 @@ def recover_delivery(out_dir, prepared_path, provider_path):
     """Rebuild a missing journal entry from the two files of a single accepted send, without sending mail."""
     snapshot = _read(prepared_path)
     accepted = _read(provider_path)
-    if not isinstance(accepted.get("pdf_sha256"),list) or len(accepted["pdf_sha256"])!=len(EDITION_IDENTITIES):
-        raise ValueError("恢复实发记录须提供两个实际发送PDF的哈希")
+    if not isinstance(accepted.get("pdf_sha256"),list) or len(accepted["pdf_sha256"])!=len(_snapshot_editions(snapshot)):
+        raise ValueError("恢复实发记录须提供每份实际发送PDF附件的哈希")
     return confirm_delivery(out_dir,snapshot,accepted["id"],provider_receipt=accepted)
 
 
@@ -270,24 +302,14 @@ def _add_row(score, row):
     score["brier"] = (score["brier"] or 0) + row["brier"]
 
 
-def _issue_scores(rows):
-    # Read the actual roster from the accepted message. Old emails have two groups in both editions.
-    by_edition = {ed: {} for ed in EDITION_IDENTITIES}
-    tenors = {}
+def _issue_scores(rows, editions):
+    _validate_roster(rows, editions)
+    by_edition = {ed: {} for ed in editions}
     for row in rows:
-        ed, group, term = row["edition"], row["group"], row["tenor"]
-        seen = tenors.setdefault((ed, group), set())
-        if group not in groups_for_edition(ed) or term not in TARGETS or term in seen:
-            raise ValueError("到期实发组、版本或期限无效或重复")
-        seen.add(term)
+        ed, group = row["edition"], row["group"]
         if group not in by_edition[ed]:
             by_edition[ed][group] = _empty_score()
         _add_row(by_edition[ed][group], row)
-    if any(s != set(TARGETS) for s in tenors.values()):
-        raise ValueError("到期实发组的四个期限不完整")
-    for ed, groups in by_edition.items():
-        if set(groups) not in (set(COMMON_GROUPS), set(groups_for_edition(ed))):
-            raise ValueError("到期实发模型组不完整")
     return by_edition
 
 
@@ -339,7 +361,7 @@ def _summarize_market(out_dir, prices, gate):
         count+=1
         if result["observed_valuation_date"]==v:
             latest.append(result)
-        for ed, groups in _issue_scores(result["rows"]).items():
+        for ed, groups in _issue_scores(result["rows"], _snapshot_editions(snap)).items():
             comparable = set(groups) == set(groups_for_edition(ed))
             for name, score in groups.items():
                 _merge_score(editions[ed][name], score)

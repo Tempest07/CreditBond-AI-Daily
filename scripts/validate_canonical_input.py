@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from creditbond_ai.data import load_scaler, load_wide_dataset
+from creditbond_ai.model_editions import MULTI_MODEL_EDITION
 from creditbond_ai.predict import predict_latest, read_previous_close_features
 from creditbond_ai.previous_close import PREVIOUS_CLOSE_VERSION
 
@@ -24,6 +25,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--canonical", required=True)
     parser.add_argument("--reference", required=True)
     parser.add_argument("--production-models", default="configs/production_models.json")
+    parser.add_argument("--edition", choices=[MULTI_MODEL_EDITION], help="Validate just the daily production edition.")
     parser.add_argument("--device", choices=["auto", "cpu", "cuda"], default="cpu")
     parser.add_argument("--out", required=True)
     parser.add_argument("--probability-atol", type=float)
@@ -129,9 +131,10 @@ def validate_previous_close(args, manifest, entries, errors):
     for key in ("format", "feature_spec_version", "dates", "feature_count", "feature_schema_sha256", "quantized_features_sha256"):
         if reference[key] != out[key]:
             errors.append(f"前收盘金本的 {key} 不符。")
-    reference_models = {item["model_dir"]: item for item in reference["models"]}
-    if set(reference_models) != {item["model_dir"] for item in out["models"]} or len(reference["models"]) != 24:
-        errors.append("金本与现行24个成员清单不一致。")
+    gold = [item for item in reference["models"] if not args.edition or item["edition"] == args.edition]
+    reference_models = {item["model_dir"]: item for item in gold}
+    if set(reference_models) != {item["model_dir"] for item in out["models"]} or len(gold) != len(entries):
+        errors.append("金本与所选版本的成员清单不一致。")
     # CPU math libraries on different machines may differ by a few ulps.
     atol = args.probability_atol if args.probability_atol is not None else 2e-5
     max_delta = 0.0
@@ -180,6 +183,10 @@ def main() -> int:
             model_entries.append((str(edition.get("key", "")), path))
     if len(model_entries) != 24:
         errors.append(f"checkpoint 总数为 {len(model_entries)}，预期 24。")
+    if args.edition:
+        model_entries = [(key, path) for key, path in model_entries if key == args.edition]
+        if len(model_entries) != 12:
+            errors.append("每日多模型版必须具有 12 个 checkpoint。")
 
     if manifest.get("feature_spec_version") == PREVIOUS_CLOSE_VERSION:
         return validate_previous_close(args, manifest, model_entries, errors)

@@ -37,9 +37,10 @@
 - `RESEND_API_KEY`
 - `RESEND_FROM`
 
+- `RESEND_TO` 是自动日报的完整收件人名单。在[仓库 Actions Secrets 设置](https://github.com/Tempest07/CreditBond-AI-Daily/settings/secrets/actions)中维护，每行一个邮箱，也可用英文逗号分隔。每封邮件最多 50 个不同地址；所有收件人可看到 To 名单。
+
 可选：
 
-- `RESEND_TO` 是自动日报的完整收件人名单。在[仓库 Actions Secrets 设置](https://github.com/Tempest07/CreditBond-AI-Daily/settings/secrets/actions)中维护，每行一个邮箱，也可用英文逗号分隔。每封邮件最多 50 个不同地址；所有收件人可看到 To 名单。
 - `CLOUDFLARE_API_TOKEN`
 - `CLOUDFLARE_ACCOUNT_ID`
 
@@ -71,20 +72,28 @@ C:\Users\weiqi\Documents\ALL\tempest07-home\gateway-worker.js
 ## 本地验证命令
 
 ```powershell
-python scripts\build_daily_report_pdf.py --json-report data\dm_daily_master_curve_2020\reports\daily_dm_update_report.json
-python scripts\publish_daily_site.py --json-report data\dm_daily_master_curve_2020\reports\daily_dm_update_report.json --html-report data\dm_daily_master_curve_2020\reports\daily_dm_update_report.html --pdf output\daily_reports\creditbond_ai_daily_2026-06-29.pdf
-python scripts\send_daily_report_resend.py --dry-run --json-report data\dm_daily_master_curve_2020\reports\daily_dm_update_report.json --report data\dm_daily_master_curve_2020\reports\daily_dm_update_report.html --pdf output\daily_reports\creditbond_ai_daily_2026-06-29.pdf
+python scripts/run_cloud_daily_report.py --skip-fetch --skip-email --device cpu
 ```
+
+该命令使用已备妥的本地前收盘输入运行多模型版，验证后生成 HTML、2 页 PDF 和站点目录。正式发件默认附 PDF，传入 `--attach-html` 可加附同版 HTML。
 
 ## 运行口径
 
 自动任务的起点为发报日前一个银行间交易日日终。发报日算第1天，第5个开市日日终验收。比如11月17日的日报，起点是16日日终，终点是23日日终。两个定时检查共用同日送达记录。手动运行默认仅验证并生成报告；对已送达日手动执行正式流程只刷新网站。
 
-正式发送要求仓库 Actions Secret `RESEND_TO` 含有非空收件地址。`--skip-email` 可用于本地双版演练。
+正式发送要求仓库 Actions Secret `RESEND_TO` 含有非空收件地址。`--skip-email` 可用于本地多模型版演练。
+
+多模型版 PDF 与邮件的三张 2× PNG 由同一个 Playwright 页面生成。运行环境需要安装依赖清单中的 Playwright 和 Chrome 或 Edge。JSON、网页、PDF 与各张图的 SHA-256 记在 `processed/previous_close_delivery.json`。Resend 请求以 `content_id` 内嵌本期图表，下载附件仍是一份两页 A4 PDF，可按原开关附 HTML。历史回执无图或单张缺失时，对应位置使用文字或数据表。
+
+本地终审使用已生成的多模型版 JSON、同目录 HTML、交付回执与 PDF。以下命令在输出目录生成可双击的邮件、同目录 PNG、纯文本和 375px / 680px 全长截图，邮件地址与密钥均无需配置。
+
+```powershell
+python scripts/preview_daily_email.py --json-report <多模型版JSON路径> --pdf <本期PDF路径> --out-dir <独立预览目录>
+```
 
 ### 精选旁路的冷启动与账本
 
-两版共用一个旁路。云端在两版模型、标准输入和当期收盘门禁全部通过后计算一次，再把相同决策写入两版日报。完整输入快照在私有账本中，公开报告只展示状态、阈值、方向和统计。
+云端在多模型版、标准输入和当期收盘门禁全部通过后计算一次旁路，将决策写入本期日报。完整输入快照在私有账本中，公开报告只展示状态、阈值、方向和统计。
 
 | Actions Secret | 用途 |
 |---|---|

@@ -107,8 +107,9 @@ def _infer_member(model, scaler, columns, frame, target):
 
 
 def build_period_fit(features_csv: Path, mechanical_members: pd.DataFrame,
-                     mechanical_predictions: pd.DataFrame, *, root: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Return the 96 constituent rows and eight recent-fit forecasts, or raise before delivery."""
+                     mechanical_predictions: pd.DataFrame, *, root: Path,
+                     edition_keys=tuple(EDITION_IDENTITIES)) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Verify and run only the requested editions of the frozen annual ensembles."""
     root = Path(root).absolute()
     bundle = root / "models/period_fit"
     spec = _manifest(bundle)
@@ -130,8 +131,12 @@ def build_period_fit(features_csv: Path, mechanical_members: pd.DataFrame,
             raise ValueError("近期拟合模型金本窗口与已封整表末60行不符")
     golden = frames if same_input else _windows(gold_content)[0]
     common = ["edition", "target", *DATES, *PROBABILITIES]
-    members = _table(mechanical_members, common + ["model", "features_sha256", "scaled_window_sha256"], 24)
-    groups = _table(mechanical_predictions, common, 8)
+    selected = set(edition_keys)
+    if not selected or not selected.issubset(EDITION_IDENTITIES):
+        raise ValueError("近期拟合模型版本未知或为空")
+    num_members = 12 * len(selected)
+    members = _table(mechanical_members, common + ["model", "features_sha256", "scaled_window_sha256"], num_members)
+    groups = _table(mechanical_predictions, common, 4 * len(selected))
     for table in (members, groups):
         if any(not table[k].astype(str).eq(v).all() for k, v in dates.items()):
             raise ValueError("基线模型与近期拟合模型的估值日、发报日或第五个交易日不符")
@@ -142,19 +147,21 @@ def build_period_fit(features_csv: Path, mechanical_members: pd.DataFrame,
     groups["_edition"] = groups.edition.map(name_map)
     members["_edition"] = members.edition.map(name_map)
     members["_path"] = members.model.map(lambda name: _model_path(name, root))
-    expected_paths = {m["model"] for m in spec["baseline_members"]}
+    expected_paths = {m["model"] for m in spec["baseline_members"] if m["edition"] in selected}
     tenors = spec["tenor_contract"]
-    needed = {(e, t["target"]) for e in EDITION_IDENTITIES for t in tenors.values()}
+    needed = {(e, t["target"]) for e in selected for t in tenors.values()}
     if set(zip(groups._edition, groups.target)) != needed or set(members._path) != expected_paths:
-        raise ValueError("基线模型的两版四期限或24个成员与固定清单不符")
+        raise ValueError(f"基线模型的四期限或{num_members}个成员与固定清单不符")
     groups = groups.set_index(["_edition", "target"], drop=False)
     members = members.set_index("_path")
-    supplied_gold = {(g["edition"], g["tenor"]): g for g in spec["golden_predictions"]}
+    supplied_gold = {(g["edition"], g["tenor"]): g for g in spec["golden_predictions"] if g["edition"] in selected}
     result_members = []
     # Each group has one baseline and three fixed annual ensembles of three members.
     yearly = {}
     for role, roster in [("baseline", spec["baseline_members"]), ("recent_fit", spec["annual_members"])]:
         for m in roster:
+            if m["edition"] not in selected:
+                continue
             key = m["edition"], m["tenor"]
             contract = tenors[m["tenor"]]
             target = contract["target"]

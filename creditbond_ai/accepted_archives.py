@@ -13,8 +13,8 @@ from zipfile import ZipFile
 
 import pandas as pd
 
-from .paired_delivery import (PREVIOUS_CLOSE_SPEC, _encode, _hash, _issue_scores, _journal, _read,
-                              _settlement, _store, delivery_entry)
+from .paired_delivery import (PREVIOUS_CLOSE_SPEC, _encode, _hash, _journal, _read,
+                              _settlement, _snapshot_editions, _store, _validate_roster, delivery_entry)
 
 
 FULL = "creditbond-ai-daily-report"
@@ -32,7 +32,7 @@ def check_entry(name, entry):
     expected = delivery_entry(entry["snapshot"], entry["message_id"], entry["acceptance"])
     if (name != _hash(entry["message_id"].encode()) + ".json" or entry["provider"] != "resend"
             or expected["snapshot_sha256"] != entry["snapshot_sha256"] or expected["acceptance"] != entry["acceptance"]
-            or len(entry["acceptance"].get("pdf_sha256", [])) != 2):
+            or len(entry["acceptance"].get("pdf_sha256", [])) != len(entry["snapshot"]["artifacts"])):
         raise ValueError("实发归档的附件、消息ID或快照校验失败")
 
 
@@ -48,7 +48,7 @@ def _check_settlement(item, linked):
         raise ValueError("实发归档的结算日期不一致")
     # Use the four recorded endpoint levels to replay the original sent predictions, including legacy issues.
     # This binds the row set, classification, unchanged yields and hits to that exact receipt.
-    _issue_scores(item["rows"])
+    _validate_roster(item["rows"], _snapshot_editions(snap))
     levels = {row["target_col"]: row["end_yield_pct"] for row in item["rows"]}
     prices = pd.DataFrame([levels], index=[end])
     gate = {k:item[k] for k in ("settlement_source", "settlement_source_sha256", "raw_curve_sha256") if k in item}

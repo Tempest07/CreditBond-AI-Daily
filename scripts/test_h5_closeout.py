@@ -32,10 +32,12 @@ class H5CloseoutTest(unittest.TestCase):
         self.queries = []
         self.quotes = {3:1.9137, 5:2.05, 10:2.0, 20:2.1}
 
-    def accepted(self, identifier, v, d, e):
+    def accepted(self, identifier, v, d, e, *, multi_only=False):
         snap = dict(signal_date=d, valuation_date=v, evaluation_end_date=e, artifacts={},
                     predictions=[])
-        for edition in EDITION_IDENTITIES:
+        if multi_only:
+            snap["edition_keys"] = ["multi_model"]
+        for edition in snap.get("edition_keys", EDITION_IDENTITIES):
             snap["artifacts"][edition] = {"pdf":_hash(edition.encode())}
             for group in groups_for_edition(edition):
                 up = group == FORMULA_RESIDUAL
@@ -46,6 +48,8 @@ class H5CloseoutTest(unittest.TestCase):
         snap["prepared_sha256"] = _hash(_encode(snap))
         provider = dict(id=identifier,status=200,signal_date=d,accepted_at=d+"T08:00:00+08:00",
                         payload_sha256=_hash(identifier.encode()),pdf_sha256=[x["pdf"] for x in snap["artifacts"].values()])
+        if multi_only:
+            provider["edition_keys"] = snap["edition_keys"]
         confirm_delivery(self.out,snap,identifier,provider_receipt=provider)
 
     def dm(self, *, data_source, curve_name, curve_terms, curve_type, start_date, end_date, timeout):
@@ -64,7 +68,7 @@ class H5CloseoutTest(unittest.TestCase):
         return closeout.run(self.out,self.archive,clock=lambda:local(stamp),fetch=fetch or self.dm)
 
     def test_exact_close_binds_four_dm_versions_and_settlement_before_next_report(self):
-        self.accepted("fixture","2026-11-16","2026-11-17","2026-11-23")
+        self.accepted("fixture","2026-11-16","2026-11-17","2026-11-23",multi_only=True)
         result = self.close("2026-11-23T20:00:00")
         self.assertEqual((result["valuation_date"],result["settled_deliveries"],result["pending_deliveries"]),
                          ("2026-11-23",1,0))
@@ -73,6 +77,7 @@ class H5CloseoutTest(unittest.TestCase):
         self.assertEqual(set(observed.data_value),set(self.quotes.values()))
         self.assertEqual([(r["direction_hits"],r["direction_n"]) for r in
                           result["latest_issues"]["multi_model"][0]["groups"].values()],[(1,3),(1,3),(2,3)])
+        self.assertEqual(result["latest_issues"]["single_model_multi_seed"], [])
         settlement, = (self.archive/"settlements").glob("*.json")
         self.assertEqual(settlement.read_bytes(),(_journal(self.out)/"settlements"/settlement.name).read_bytes())
         original = settlement.read_bytes()

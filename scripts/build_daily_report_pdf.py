@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 from datetime import date
 from html.parser import HTMLParser
 from pathlib import Path
@@ -38,6 +37,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--json-report", default=DEFAULT_JSON, help="Used for report date fallback.")
     parser.add_argument("--html-report", default=DEFAULT_HTML, help="Full HTML daily report to render.")
     parser.add_argument("--out", default="")
+    parser.add_argument("--email-chart-dir", type=Path, help="Export the three inline email charts alongside the PDF.")
     return parser.parse_args()
 
 
@@ -244,8 +244,56 @@ def _validate_two_page_pdf(path: Path, signal_date: str, group_names: tuple[str,
             raise RuntimeError(f"PDF 四期限卡片缺少实发模型组：{name}")
 
 
+# Match the report's three actual charts, excluding the tiny SVGs in its legend and appendix.
+_CHART_CAPTURE = {
+    "scatter": (".threshold-chart > svg", 880, "#ffffff"),
+    "drivers": ('svg[aria-labelledby="driver-title"]', 760, "#faf8f5"),
+    "curve": ('svg[aria-labelledby="curve-title"]', 760, "#faf8f5"),
+}
+
+
+def _render_in_browser(browser: Path, document: Path, candidate: Path, *, capture_charts: bool) -> dict[str, bytes]:
+    from playwright.sync_api import sync_playwright
+
+    images = {}
+    with sync_playwright() as playwright:
+        chromium = playwright.chromium.launch(executable_path=str(browser))
+        try:
+            page = chromium.new_page(viewport={"width": 1200, "height": 950}, device_scale_factor=2)
+            page.goto(document.as_uri(), wait_until="load")
+            page.evaluate("document.fonts.ready.then(() => true)")
+            if capture_charts:
+                for key, (selector, width, background) in _CHART_CAPTURE.items():
+                    chart = page.locator(selector)
+                    if chart.count() == 0:
+                        continue
+                    # The two narrow PDF cards need full-width images in email. Playwright
+                    # removes this temporary screen stylesheet before printing the same page.
+                    style = (".drivers-grid { grid-template-columns: minmax(0, 1fr) !important; }"
+                             f"{selector} {{ width:{width}px !important; max-width:100% !important; "
+                             f"height:auto !important; background-color:{background} !important; }}")
+                    images[key] = chart.screenshot(type="png", scale="device", style=style, animations="disabled")
+            page.emulate_media(media="print")
+            page.pdf(path=candidate, format="A4", prefer_css_page_size=True, print_background=True,
+                     display_header_footer=False)
+        finally:
+            chromium.close()
+    return images
+
+
+def _replace_bytes(path: Path, payload: bytes) -> None:
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, suffix=".tmp", delete=False)
+    staged = Path(stream.name)
+    try:
+        with stream:
+            stream.write(payload)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
 def render_pdf_with_browser(html_report: Path, out_path: Path, *, expected_signal_date: str | None = None,
-                            group_names: tuple[str, ...] = ()) -> Path:
+                            group_names: tuple[str, ...] = (), email_chart_dir: Path | None = None) -> Path:
     browser = find_browser()
     if browser is None:
         raise RuntimeError("找不到 Chrome 或 Edge，无法把完整 HTML 日报渲染为 PDF。")
@@ -254,7 +302,6 @@ def render_pdf_with_browser(html_report: Path, out_path: Path, *, expected_signa
     with tempfile.TemporaryDirectory(prefix="creditbond_ai_pdf_") as tmp:
         tmp_dir = Path(tmp)
         print_html = tmp_dir / "daily_report_print.html"
-        profile_dir = tmp_dir / "browser_profile"
         candidate = tmp_dir / "browser_output.pdf"
         layout = _prepare_print_html(html_report, print_html)
         if layout.layout == "two-page":
@@ -265,38 +312,9 @@ def render_pdf_with_browser(html_report: Path, out_path: Path, *, expected_signa
                 raise RuntimeError("双页 HTML 缺少有效的 ISO 发报日 creditbond-signal-date") from exc
             if expected_signal_date is not None and layout.signal_date != expected_signal_date:
                 raise RuntimeError(f"HTML 发报日 {layout.signal_date} 与 JSON 发报日 {expected_signal_date} 不符")
-        cmd = [
-            str(browser),
-            "--headless=new",
-            "--disable-gpu",
-            "--disable-extensions",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--user-data-dir={profile_dir}",
-            "--no-pdf-header-footer",
-            "--print-to-pdf-no-header",
-            f"--print-to-pdf={candidate}",
-            print_html.as_uri(),
-        ]
-        result = subprocess.run(cmd, cwd=ROOT, text=True, capture_output=True, timeout=120)
-        if result.returncode != 0:
-            raise RuntimeError(
-                "HTML 转 PDF 失败："
-                + (result.stderr.strip() or result.stdout.strip() or f"exit code {result.returncode}")
-            )
-        deadline = time.monotonic() + 15
-        previous_size = -1
-        stable_checks = 0
-        while time.monotonic() < deadline:
-            if candidate.exists():
-                size = candidate.stat().st_size
-                with candidate.open("rb") as stream:
-                    has_pdf_header = stream.read(5) == b"%PDF-"
-                stable_checks = stable_checks + 1 if size == previous_size else 0
-                if size >= 10_000 and has_pdf_header and stable_checks >= 2:
-                    break
-                previous_size = size
-            time.sleep(0.25)
+        if email_chart_dir is not None and layout.layout != "two-page":
+            raise ValueError("邮件图表需要双页日报模板。")
+        images = _render_in_browser(browser, print_html, candidate, capture_charts=email_chart_dir is not None)
         payload = candidate.read_bytes() if candidate.exists() else b""
         if len(payload) < 10_000 or payload[:5] != b"%PDF-":
             raise RuntimeError(f"PDF 未正常生成或文件过小：{out_path}")
@@ -309,15 +327,16 @@ def render_pdf_with_browser(html_report: Path, out_path: Path, *, expected_signa
                 expected = "恰好 1 页" if one_page else "至少 2 页"
                 raise RuntimeError(f"PDF 分页验收失败，模板要求{expected}，实得 {page_count} 页：{out_path}")
 
-    # Stage on the destination filesystem so only fully verified bytes replace an old report.
-    stream = tempfile.NamedTemporaryFile(dir=out_path.parent, suffix=".tmp", delete=False)
-    staged = Path(stream.name)
-    try:
-        with stream:
-            stream.write(payload)
-        staged.replace(out_path)
-    finally:
-        staged.unlink(missing_ok=True)
+    # Publish only after the PDF has passed its date, layout and semantic checks.
+    if email_chart_dir is not None:
+        email_chart_dir.mkdir(parents=True, exist_ok=True)
+        for key in _CHART_CAPTURE:
+            target = email_chart_dir / f"email_chart_{key}.png"
+            if key in images:
+                _replace_bytes(target, images[key])
+            else:
+                target.unlink(missing_ok=True)
+    _replace_bytes(out_path, payload)
     return out_path
 
 
@@ -334,7 +353,11 @@ def main() -> int:
     date_text = report_date(report) or "latest"
     out = resolve_path(args.out) if args.out else ROOT / "output" / "daily_reports" / f"creditbond_ai_daily_{date_text}.pdf"
     groups = tuple(group["display_name"] for group in report.get("forecast_groups", {}).values())
-    path = render_pdf_with_browser(html_report, out, expected_signal_date=report.get("signal_date"), group_names=groups)
+    chart_dir = resolve_path(args.email_chart_dir) if args.email_chart_dir is not None else None
+    if chart_dir is not None and (report.get("model_edition") or {}).get("key") != "multi_model":
+        raise ValueError("内嵌图仅从多模型版日报生成。")
+    path = render_pdf_with_browser(html_report, out, expected_signal_date=report.get("signal_date"),
+                                   group_names=groups, email_chart_dir=chart_dir)
     print(path)
     return 0
 

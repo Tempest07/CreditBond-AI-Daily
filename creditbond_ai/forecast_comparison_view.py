@@ -5,7 +5,7 @@ from html import escape
 import math
 import re
 
-from .model_editions import EDITION_IDENTITIES
+from .model_editions import EDITION_IDENTITIES, MULTI_MODEL_EDITION
 from .forecast_groups import COMMON_GROUPS, FORMULA_RESIDUAL, GROUP_NAMES, groups_for_edition
 
 
@@ -26,11 +26,12 @@ def edition_key(report: dict) -> str:
 
 def checked_editions(reports: list[dict], primary: dict, *, require_current: bool = False) -> list[dict]:
     keys = [edition_key(r) for r in reports]
-    if len(keys) != 2 or set(keys) != set(EDITION_IDENTITIES):
-        raise ValueError("同一期日报必须同时包含两种模型版本，且每版仅一份。")
+    expected = {MULTI_MODEL_EDITION} if require_current else set(EDITION_IDENTITIES)
+    if len(keys) != len(expected) or set(keys) != expected or edition_key(primary) not in expected:
+        raise ValueError("当期只接受一份多模型版日报。" if require_current else "历史双版日报须完整且每版仅一份。")
     for field in ("valuation_date", "signal_date", "evaluation_end_date", "features_sha256"):
         if not primary.get(field) or any(r.get(field) != primary[field] for r in reports):
-            raise ValueError(f"两版日报的 {field} 不一致或缺失。")
+            raise ValueError(f"日报的 {field} 不一致或缺失。")
     if next(r for r in reports if edition_key(r) == edition_key(primary)) != primary:
         raise ValueError("主报告与同版报告原件不一致。")
     for report in reports:
@@ -40,7 +41,7 @@ def checked_editions(reports: list[dict], primary: dict, *, require_current: boo
 
 def _group_keys(report: dict, *, require_current: bool = False) -> tuple[str, ...]:
     expected = groups_for_edition(edition_key(report))
-    actual = set(report["forecast_groups"])
+    actual = set(report.get("forecast_groups") or {})
     if actual == set(expected):
         return expected
     if not require_current and actual == set(COMMON_GROUPS):
