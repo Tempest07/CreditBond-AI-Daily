@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -15,6 +16,7 @@ ROOT = Path(__file__).absolute().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0,str(ROOT))
 from creditbond_ai.interbank_calendar import is_interbank_trading_day, previous_interbank_trading_day, interbank_session_offset
+from creditbond_ai.email_charts import CHARTS
 from creditbond_ai.model_editions import MULTI_MODEL_EDITION
 from creditbond_ai.previous_close import PREVIOUS_CLOSE_VERSION, CURVE_IDS
 REQUIRED_TENORS = ("3年", "5年", "10年", "20年")
@@ -109,6 +111,38 @@ def file_sha256(path: str | Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def export_issue_files(json_report: Path, html_report: Path, pdf_path: Path) -> tuple[dict, dict]:
+    """Render one immutable source pair and bind only charts captured in that rendering."""
+    pdf_path.parent.mkdir(parents=True, exist_ok=True)
+    with (tempfile.TemporaryDirectory(dir=json_report.parent) as report_stage,
+          tempfile.TemporaryDirectory(dir=pdf_path.parent) as pdf_stage):
+        staged = Path(report_stage).resolve()
+        edition = {}
+        for kind, source in (("json", json_report), ("html", html_report)):
+            content = source.read_bytes()
+            (staged / source.name).write_bytes(content)
+            edition[kind] = hashlib.sha256(content).hexdigest()
+        staged_pdf = Path(pdf_stage).resolve() / pdf_path.name
+        staged_charts = staged / "email_charts"
+        run([sys.executable, "scripts/build_daily_report_pdf.py",
+             "--json-report", str(staged / json_report.name), "--html-report", str(staged / html_report.name),
+             "--out", str(staged_pdf), "--email-chart-dir", str(staged_charts)])
+        edition["pdf"] = file_sha256(staged_pdf)
+        chart_dir = json_report.parent / "email_charts"
+        chart_dir.mkdir(exist_ok=True)
+        hashes = {}
+        for key in CHARTS:
+            name = f"email_chart_{key}.png"
+            candidate = staged_charts / name
+            if candidate.is_file():
+                hashes[key] = file_sha256(candidate)
+                candidate.replace(chart_dir / name)
+            else:
+                (chart_dir / name).unlink(missing_ok=True)
+        staged_pdf.replace(pdf_path)
+        return edition, hashes
 
 
 def validate_previous_close_report(report: dict, signal_day: date, input_hash: str) -> None:
@@ -353,18 +387,20 @@ def main() -> int:
     json_report.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf8")
     write_daily_html(report, html_report)
     write_daily_markdown(report, report["markdown_report_path"])
-    run([sys.executable, "scripts/build_daily_report_pdf.py",
-         "--json-report", str(json_report), "--html-report", str(html_report), "--out", str(pdf_path)])
+    edition_hashes, chart_hashes = export_issue_files(json_report, html_report, pdf_path)
 
     delivery = {
         "signal_date": today.isoformat(), "valuation_date": data_end.isoformat(),
         "features_sha256": canonical_hash,
         "edition_keys": [MULTI_MODEL_EDITION],
-        "editions": [{"json": file_sha256(json_report), "html": file_sha256(html_report), "pdf": file_sha256(pdf_path)}],
+        "editions": [edition_hashes],
+        "email_charts": chart_hashes,
     }
-    (out_dir / "processed/previous_close_delivery.json").write_text(
-        json.dumps(delivery, indent=2), encoding="utf8"
-    )
+    receipt = out_dir / "processed/previous_close_delivery.json"
+    with tempfile.TemporaryDirectory(dir=receipt.parent) as staging:
+        prepared = Path(staging) / receipt.name
+        prepared.write_text(json.dumps(delivery, indent=2), encoding="utf8")
+        prepared.replace(receipt)
     run([sys.executable, "scripts/publish_daily_site.py",
          "--json-report", str(json_report), "--html-report", str(html_report),
          "--pdf", str(pdf_path), "--out-dir", args.site_dir,

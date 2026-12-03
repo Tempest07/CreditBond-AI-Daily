@@ -13,6 +13,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from PIL import Image
 from pypdf import PdfWriter
 
 sys.path.insert(0, str(Path(__file__).absolute().parent))
@@ -227,6 +228,72 @@ class PairedPresentation(unittest.TestCase):
         self.args.json_report, self.args.report, other_pdf = self.files["single_model_multi_seed"]
         self.args.pdf = [other_pdf]
         with self.assertRaises(ValueError):
+            mail.build_payload(self.args)
+
+    def _write_accepted_charts(self):
+        chart_dir = self.primary_paths[1].parent / "email_charts"
+        chart_dir.mkdir()
+        paths = {}
+        for key, color in (("scatter", "white"), ("drivers", "tan"), ("curve", "black")):
+            path = chart_dir / f"email_chart_{key}.png"
+            Image.new("RGB", (8, 4), color).save(path)
+            paths[key] = path
+        self.new_receipt["email_charts"] = {k: hashlib.sha256(p.read_bytes()).hexdigest() for k, p in paths.items()}
+        self.receipt_path.write_text(json.dumps(self.new_receipt), encoding="utf8")
+        return paths
+
+    @patch("send_daily_report_resend.datetime")
+    @patch("send_daily_report_resend.urllib.request.urlopen")
+    def test_single_pdf_and_inline_charts_reach_resend_as_separate_parts(self, transport, clock):
+        clock.now.return_value = datetime.fromisoformat("2026-12-01T08:00:00+08:00")
+        paths = self._write_accepted_charts()
+        self.args.dry_run = False
+        self.args.attach_html = True
+        payload = mail.build_payload(self.args)
+        transport.return_value.__enter__.return_value.status = 200
+        transport.return_value.__enter__.return_value.read.return_value = b'{"id":"simulated"}'
+        result = mail.send_with_resend("test-key", payload)
+        attached = json.loads(transport.call_args.args[0].data)["attachments"]
+        self.assertEqual(len(attached), 5)
+        self.assertEqual([a["filename"] for a in attached if "content_id" not in a],
+                         [self.primary_paths[2].name, self.primary_paths[1].name])
+        self.assertNotRegex(payload["html"].lower(), r"<style|<svg|var\(\s*--|data-tailwind-version|flex|grid|data:image/png;base64")
+        safe = json.dumps(mail.safe_payload(payload))
+        for key, path in paths.items():
+            cid = f"creditbond-{key}"
+            attachment, = [a for a in attached if a.get("content_id") == cid]
+            self.assertEqual(attachment["content_type"], "image/png")
+            self.assertEqual(attachment["filename"], path.name)
+            self.assertEqual(base64.b64decode(attachment["content"], validate=True), path.read_bytes())
+            self.assertNotIn(attachment["content"], safe)
+            self.assertEqual(payload["html"].count(f'src="cid:{cid}"'), 1)
+            self.assertNotIn("cid:", payload["text"])
+        accepted = mail.write_acceptance(self.root / "acceptance.json", result, payload)
+        self.assertEqual(accepted["pdf_sha256"], [self.new_receipt["editions"][0]["pdf"]])
+
+    def test_missing_chart_degrades_independently_and_unsigned_files_are_never_embedded(self):
+        paths = self._write_accepted_charts()
+        paths["drivers"].unlink()
+        payload = mail.build_payload(self.args)
+        self.assertNotIn("cid:creditbond-drivers", payload["html"])
+        self.assertEqual({a["content_id"] for a in payload["attachments"] if "content_id" in a},
+                         {"creditbond-scatter", "creditbond-curve"})
+        for receipt in (self.old_receipt, {**self.new_receipt, "signal_date": "2026-11-20"},
+                        {**self.new_receipt, "features_sha256": "other-input"},
+                        {**self.new_receipt, "valuation_date": "2026-11-27"},
+                        {**self.new_receipt, "edition_keys": ["single_model_multi_seed"]},
+                        {**self.new_receipt, "editions": [{"pdf": "different-report"}]}):
+            self.receipt_path.write_text(json.dumps(receipt), encoding="utf8")
+            payload = mail.build_payload(self.args)
+            self.assertNotIn("<img", payload["html"].lower())
+            self.assertEqual(len(payload["attachments"]), 1)
+        self.receipt_path.unlink()
+        self.assertNotIn("<img", mail.build_payload(self.args)["html"].lower())
+
+    def test_changed_chart_bytes_cannot_be_sent(self):
+        paths = self._write_accepted_charts()
+        paths["scatter"].write_bytes(paths["curve"].read_bytes())
+        with self.assertRaisesRegex(ValueError, "scatter"):
             mail.build_payload(self.args)
 
     def test_missing_group_term_architecture_or_wrong_window_stops(self):

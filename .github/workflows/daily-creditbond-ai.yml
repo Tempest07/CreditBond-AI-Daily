@@ -281,6 +281,7 @@ jobs:
           path: |
             data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.html
             data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.json
+            data/dm_daily_master_curve_2020/reports_multi_model/email_charts/*.png
             data/dm_daily_master_curve_2020/processed/canonical_input_gate.json
             data/dm_daily_master_curve_2020/processed/previous_close_live_gate.json
             data/dm_daily_master_curve_2020/processed/previous_close_delivery.json
@@ -304,6 +305,7 @@ jobs:
             data/dm_daily_master_curve_2020/reports_multi_model/dm-previous-close-v2/paired_h5/**
             data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.json
             data/dm_daily_master_curve_2020/reports_multi_model/daily_dm_update_report.html
+            data/dm_daily_master_curve_2020/reports_multi_model/email_charts/*.png
             output/daily_reports/creditbond_ai_daily_${{ steps.session.outputs.day }}_multi_model.pdf
 
       - name: Deploy Cloudflare Pages

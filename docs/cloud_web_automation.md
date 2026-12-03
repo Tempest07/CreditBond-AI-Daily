@@ -83,6 +83,14 @@ python scripts/run_cloud_daily_report.py --skip-fetch --skip-email --device cpu
 
 正式发送要求仓库 Actions Secret `RESEND_TO` 含有非空收件地址。`--skip-email` 可用于本地多模型版演练。
 
+多模型版 PDF 与邮件的三张 2× PNG 由同一个 Playwright 页面生成。运行环境需要安装依赖清单中的 Playwright 和 Chrome 或 Edge。JSON、网页、PDF 与各张图的 SHA-256 记在 `processed/previous_close_delivery.json`。Resend 请求以 `content_id` 内嵌本期图表，下载附件仍是一份两页 A4 PDF，可按原开关附 HTML。历史回执无图或单张缺失时，对应位置使用文字或数据表。
+
+本地终审使用已生成的多模型版 JSON、同目录 HTML、交付回执与 PDF。以下命令在输出目录生成可双击的邮件、同目录 PNG、纯文本和 375px / 680px 全长截图，邮件地址与密钥均无需配置。
+
+```powershell
+python scripts/preview_daily_email.py --json-report <多模型版JSON路径> --pdf <本期PDF路径> --out-dir <独立预览目录>
+```
+
 ### 精选旁路的冷启动与账本
 
 云端在多模型版、标准输入和当期收盘门禁全部通过后计算一次旁路，将决策写入本期日报。完整输入快照在私有账本中，公开报告只展示状态、阈值、方向和统计。

@@ -1,6 +1,5 @@
 """Projection of the multi-model forecast, market close and selective ledger into email."""
 from pathlib import Path
-import re
 import sys
 import unittest
 
@@ -44,25 +43,78 @@ class MultiModelEmailDigest(unittest.TestCase):
         markup, plain = build_email_digest(report, [report])
         dom = ReportDOM(markup).root
         tables = {t.get("aria-label"): t for t in dom.iter("table") if t.get("aria-label")}
-        self.assertEqual(list(tables), ["四期限行情与主模型", "精选低频旁路明细", "20 日变动驱动拆解", "曲线斜率", "复盘与模型治理"])
         for text in (words(dom), plain):
-            for value in ("信用债策略日报 · 多模型版", "2026-12-02", "2026-12-03", "2026-12-09",
+            for value in ("信用债策略日报", "多模型版", "2026-12-02", "2026-12-03", "2026-12-09",
                           "3Y 看多已激活", "其余 3 个期限观望", "收件日 2026-12-03", "累计非零结算 4 笔",
                           "胜率 75.0%", "60 个开市日 2 笔", "20Y AAA+", "2.3000%", "85.0% / 99.0%",
-                          "较震荡 +47.0pp", "近期拟合 看多 / 公式纠错 看空", "三组方向分化",
+                          "较震荡 +47.0pp", "近期拟合模型", "公式估计＋模型纠错", "三组方向分化",
                           "公式偏空 · 4/4 同向", "预计 +2.0 bp", "已达80%线 1.20", "79.0%",
                           "看多 第 3/5 日", "动能衰减预警", "高波动一票否决", "1Y存单5日逆风否决",
                           "-2.00 bp", "+7.00 bp", "+5.00 bp", "+10.0 bp", "20日变陡 1.0 bp",
-                          "本期命中 1/1", "待复盘 3 笔", "显著漂移 -5.00σ", "波动20日", "训练候选并观察",
-                          "随信附多模型版 2 页 A4 PDF"):
+                          "本期命中 1/1", "待复盘 3 笔", "显著漂移", "-5.00σ", "波动20日", "训练候选并观察",
+                          "随信附多模型版 2 页 A4 PDF", "Top 12 漂移特征"):
                 self.assertIn(value, text)
             self.assertNotIn("单模型", text)
-        self.assertNotRegex(markup.lower(), r"<style|<svg|var\(\s*--|data-tailwind-version|display\s*:\s*(?:inline-)?(?:flex|grid)")
-        for node in dom.iter():
-            if re.search(r"(?:^|;)\s*color\s*:\s*#(?:b91c1c|147a53)", node.get("style", ""), re.I):
-                self.assertRegex(words(node), r"^(?:看多|看空|偏多|偏空|[+-]\d+(?:\.\d+)?)$")
+        self.assertIn("20 日变动驱动拆解", tables)
         self.assertNotIn("随附多模型版 HTML", plain)
         self.assertIn("随附多模型版 HTML", build_email_digest(report, [report], has_html_attachment=True)[1])
+
+    def test_card_numeric_order_colors_and_widths(self):
+        report = sample()
+        p = {"看多": .17654321, "看空": .61234567, "震荡": .21111112}
+        term = report["forecast_groups"]["recent_fit"]["tenors"]["3年"]
+        term.update(direction="收益率上行", probabilities=p)
+        report["forecast_groups"]["baseline"]["tenors"]["3年"].update(direction="收益率上行", probabilities=p)
+        report["selective_shadow"]["rows"][2].update(snr=.8, threshold20=1.2)
+        markup, plain = build_email_digest(report, [report])
+        dom = ReportDOM(markup).root
+        tables = [t for t in dom.iter("table") if t.get("aria-label")]
+        bars = [t for t in tables if t.get("aria-label") == "基线三类概率"]
+        self.assertEqual(len(bars), 4)
+        self.assertEqual([(c.get("width"), c.get("bgcolor"), c.get("height")) for c in bars[0].iter("td")],
+                         [("17.654321%", "#c83232", "6"), ("61.234567%", "#16855a", "6"), ("21.111112%", "#d6d3d1", "6")])
+        groups = [t for t in tables if t.get("aria-label", "").endswith("三组方向与概率")]
+        self.assertEqual(len(groups), 4)
+        members = [list(row.iter("td")) for row in groups[0].find("tbody")]
+        self.assertEqual([words(c) for c in members[1]], ["近期拟合模型", "看空", "61.2%", "17.7%", "21.1%"])
+        for cells in members:
+            self.assertTrue(all(c.get("align") == "right" for c in cells[2:]))
+        shadow_bars = [t for t in tables if t.get("aria-label") == "SNR 历史分位与 80% 出手线"]
+        self.assertEqual(len(shadow_bars), 4)
+        segments = list(shadow_bars[0].iter("td"))
+        self.assertEqual([cell.get("width") for cell in segments], ["79%", "1%", "20%"])
+        self.assertEqual(segments[0].get("bgcolor"), "#9a6b38")
+        self.assertIn("border-left:", segments[-1].get("style"))
+        for text in (words(dom), plain):
+            self.assertIn("未达80%线 1.20", text)
+            self.assertIn("还差 0.40", text)
+        self.assertIn("▼ 看空已激活", words(dom))
+
+    def test_chart_sources_are_optional_and_local_or_cid_only(self):
+        report = sample()
+        names = ("scatter", "drivers", "curve")
+        empty_html, expected_plain = build_email_digest(report, [report])
+        self.assertNotIn("<img", empty_html)
+        for sources, expected in [
+            ({name: f"cid:creditbond-{name}" for name in names}, [f"cid:creditbond-{name}" for name in names]),
+            ({name: f"email_chart_{name}.png" for name in names}, [f"email_chart_{name}.png" for name in names]),
+            ({"curve": "./email_chart_curve.png", "drivers": "data:image/png;base64,AAAA",
+              "scatter": "https://example.invalid/s.png"}, ["./email_chart_curve.png"]),
+        ]:
+            with self.subTest(expected=expected):
+                html, plain = build_email_digest(report, [report], chart_sources=sources)
+                self.assertEqual(plain, expected_plain)
+                self.assertNotRegex(html.lower(), r"<style|<svg|var\(\s*--|data-tailwind-version|data:image|flex|grid")
+                self.assertNotIn("example.invalid", html)
+                for key in ("国债利率端", "信用利差端", "净变动", "当日实线", "20日前虚线"):
+                    self.assertIn(key, html)
+                    self.assertIn(key, plain)
+                imgs = list(ReportDOM(html).root.iter("img"))
+                self.assertEqual([img.get("src") for img in imgs], expected)
+                for img in imgs:
+                    self.assertTrue(img.get("alt"))
+                    self.assertEqual(img.get("width"), "100%")
+                    self.assertIn("width:100%;height:auto;border:0", img.get("style"))
 
     def test_missing_spread_leaves_net_and_does_not_make_up_government_contribution(self):
         report = sample()
@@ -107,7 +159,7 @@ class MultiModelEmailDigest(unittest.TestCase):
         del shadow["ncd_status"]
         shadow["statistics"].clear()
         _, plain = build_email_digest(report, [report])
-        self.assertIn("四期限均观望", plain)
+        self.assertIn("严格方向观望", plain)
         self.assertIn("观望 · 偏多 62.0%", plain)
         self.assertIn("1Y 存单待核验", plain)
         self.assertIn("累计结算待核", plain)

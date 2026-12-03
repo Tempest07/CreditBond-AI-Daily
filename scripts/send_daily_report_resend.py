@@ -20,6 +20,7 @@ from daily_report_utils import ROOT, load_report, report_date, resolve_path
 
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+from creditbond_ai.email_charts import CHARTS
 from creditbond_ai.forecast_comparison_view import (
     check_edition_html, checked_editions, edition_key,
 )
@@ -62,6 +63,38 @@ def _attachment(path: Path, data: bytes) -> dict:
         "filename": path.name,
         "content": base64.b64encode(data).decode("ascii"),
     }
+
+
+def _inline_charts(report: dict, json_path: Path, html_path: Path, pdf: Path,
+                   snapshot: dict[Path, bytes]) -> dict[str, dict]:
+    """Read the PNGs recorded in the delivery receipt for this specific report."""
+    receipt_path = json_path.parent.parent / "processed" / "previous_close_delivery.json"
+    try:
+        receipt = load_report(receipt_path)
+    except FileNotFoundError:
+        return {}
+    chart_hashes = receipt.get("email_charts")
+    if not chart_hashes:
+        return {}
+    report_files = {"json": json_path, "html": html_path, "pdf": pdf}
+    hashes = {kind: hashlib.sha256(snapshot[path]).hexdigest() for kind, path in report_files.items()}
+    issue_fields = ("signal_date", "valuation_date", "features_sha256")
+    if (receipt.get("edition_keys") != [MULTI_MODEL_EDITION] or receipt.get("editions") != [hashes]
+            or any(receipt.get(field) != report[field] for field in issue_fields)):
+        return {}
+    inline = {}
+    for key, content_id in CHARTS.items():
+        if key not in chart_hashes:
+            continue
+        path = html_path.parent / "email_charts" / f"email_chart_{key}.png"
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            continue
+        if not data.startswith(b"\x89PNG\r\n\x1a\n") or hashlib.sha256(data).hexdigest() != chart_hashes[key]:
+            raise ValueError(f"邮件图表 {key} 的 PNG 原件与本期验收回执不符。")
+        inline[key] = {**_attachment(path, data), "content_id": content_id, "content_type": "image/png"}
+    return inline
 
 
 def _canonical_sender_address(from_email: str) -> str:
@@ -123,12 +156,15 @@ def build_payload(args: argparse.Namespace, *, accepted_artifacts: list[dict] | 
     for label in ("多模型版", GROUP_NAMES["baseline"], GROUP_NAMES["recent_fit"], GROUP_NAMES[FORMULA_RESIDUAL]):
         if label not in subject:
             subject += "｜" + label
+    inline = _inline_charts(report, json_path, report_path, pdf, snapshot)
     report_html, plain_text = build_email_digest(
         report, reports, has_html_attachment=args.attach_html, pdf_count=len(pdf_paths),
+        chart_sources={key: "cid:" + item["content_id"] for key, item in inline.items()},
     )
     attachments = [_attachment(p, snapshot[p]) for p in pdf_paths]
     if args.attach_html:
         attachments.append(_attachment(report_path, snapshot[report_path]))
+    attachments.extend(inline.values())
 
     return {
         "from": _canonical_sender_address(args.from_email),

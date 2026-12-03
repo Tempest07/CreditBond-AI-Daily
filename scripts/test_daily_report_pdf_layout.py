@@ -4,7 +4,7 @@ import tempfile
 import unittest
 from io import BytesIO
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from reportlab.lib.pagesizes import A4
 from reportlab.pdfbase import pdfmetrics
@@ -74,14 +74,13 @@ class DailyReportPDFLayoutTest(unittest.TestCase):
                 with self.subTest(head=head, count=count):
                     source.write_text(f"<html><head>{head}</head><body>Report</body></html>", encoding="utf-8")
                     payload = b"%PDF-1.4\n/Type /Pages\n" + b"/Type /Page\n" * count + bytes(10_000)
-                    def print_report(cmd, **kwargs):
-                        output = next(arg.split("=",1)[1] for arg in cmd if arg.startswith("--print-to-pdf="))
-                        Path(output).write_bytes(payload)
-                        return subprocess.CompletedProcess(cmd, 0)
+                    def print_report(browser, document, candidate, *, capture_charts):
+                        self.assertFalse(capture_charts)
+                        candidate.write_bytes(payload)
+                        return {}
 
                     with patch.object(exporter, "find_browser", return_value=Path("browser")), \
-                         patch.object(exporter.subprocess, "run", side_effect=print_report), \
-                         patch.object(exporter.time, "sleep"):
+                         patch.object(exporter, "_render_in_browser", side_effect=print_report):
                         if expected_error:
                             with self.assertRaisesRegex(RuntimeError, expected_error):
                                 exporter.render_pdf_with_browser(source, target)
@@ -128,19 +127,14 @@ class DailyReportPDFLayoutTest(unittest.TestCase):
                 with self.subTest(meta=meta, expected_date=expected_date, error=error):
                     source.write_text(f"<html><head>{TWO_PAGE}{meta}</head></html>", encoding="utf-8")
                     payload = pdf_payload(*pages) if pages else b""
-                    def print_report(cmd, **kwargs):
-                        if not any(arg.startswith("--print-to-pdf=") for arg in cmd):
-                            return run_command(cmd, **kwargs)  # real Poppler on hosts without pypdf
+                    def print_report(browser, document, candidate, *, capture_charts):
                         self.assertTrue(pages, "Invalid input must fail before printing")
-                        output = next(arg.split("=", 1)[1] for arg in cmd if arg.startswith("--print-to-pdf="))
-                        self.assertNotEqual(Path(output), target)
-                        Path(output).write_bytes(payload)
-                        return subprocess.CompletedProcess(cmd, 0)
+                        self.assertNotEqual(candidate, target)
+                        candidate.write_bytes(payload)
+                        return {}
 
-                    run_command = subprocess.run
                     with patch.object(exporter, "find_browser", return_value=Path("browser")), \
-                         patch.object(exporter.subprocess, "run", side_effect=print_report), \
-                         patch.object(exporter.time, "sleep"):
+                         patch.object(exporter, "_render_in_browser", side_effect=print_report):
                         if error:
                             with self.assertRaisesRegex(RuntimeError, error):
                                 exporter.render_pdf_with_browser(source, target, expected_signal_date=expected_date)
@@ -149,6 +143,64 @@ class DailyReportPDFLayoutTest(unittest.TestCase):
                             exporter.render_pdf_with_browser(source, target, expected_signal_date=expected_date)
                             self.assertEqual(target.read_bytes(), payload)
                     self.assertEqual(sorted(p.name for p in Path(tmp).iterdir()), ["report.pdf", "source.html"])
+
+    def test_same_retina_page_captures_screen_charts_then_prints_the_pdf(self):
+        html = Path("report.html").absolute()
+        pdf = Path("report.pdf")
+        with patch("playwright.sync_api.sync_playwright") as driver:
+            launch = driver.return_value.__enter__.return_value.chromium.launch
+            browser = launch.return_value
+            page = browser.new_page.return_value
+            phase = []
+            charts = {name: MagicMock() for name in exporter._CHART_CAPTURE}
+            for name, chart in charts.items():
+                chart.count.return_value = int(name != "drivers")
+                def capture(*, type, scale, style, animations, name=name):
+                    self.assertEqual((type, scale), ("png", "device"))
+                    self.assertIn("#ffffff" if name == "scatter" else "#faf8f5", style)
+                    phase.append(name)
+                    return name.encode()
+                chart.screenshot.side_effect = capture
+            page.locator.side_effect = [charts[name] for name in exporter._CHART_CAPTURE]
+            page.emulate_media.side_effect = lambda **kwargs: phase.append(kwargs["media"])
+            page.pdf.side_effect = lambda **kwargs: phase.append("pdf")
+
+            images = exporter._render_in_browser(Path("browser"), html, pdf, capture_charts=True)
+            self.assertEqual(images, {"scatter": b"scatter", "curve": b"curve"})
+            self.assertEqual(phase, ["scatter", "curve", "print", "pdf"])
+            launch.assert_called_once()
+            browser.new_page.assert_called_once()
+            self.assertEqual(browser.new_page.call_args.kwargs["device_scale_factor"], 2)
+            page.goto.assert_called_once_with(html.as_uri(), wait_until="load")
+            page.pdf.assert_called_once_with(path=pdf, format="A4", prefer_css_page_size=True,
+                                             print_background=True, display_header_footer=False)
+            browser.close.assert_called_once()
+
+    def test_only_validated_edition_replaces_charts_and_clears_absent_previous_chart(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            source, pdf, charts = root / "report.html", root / "issued.pdf", root / "charts"
+            source.write_text(f"<html><head>{TWO_PAGE}{DATE_META}</head></html>", encoding="utf-8")
+            charts.mkdir()
+            for key in exporter._CHART_CAPTURE:
+                (charts / f"email_chart_{key}.png").write_bytes(b"previous")
+            def render(browser, document, candidate, *, capture_charts):
+                self.assertTrue(capture_charts)
+                candidate.write_bytes(payload)
+                return {"scatter": b"new scatter", "drivers": b"new drivers"}
+
+            with patch.object(exporter, "find_browser", return_value=Path("browser")), \
+                 patch.object(exporter, "_render_in_browser", side_effect=render):
+                payload = pdf_payload(PAGE_ONE, "")
+                with self.assertRaisesRegex(RuntimeError, "第 2 页"):
+                    exporter.render_pdf_with_browser(source, pdf, email_chart_dir=charts)
+                self.assertFalse(pdf.exists())
+                self.assertEqual([f.read_bytes() for f in charts.iterdir()], [b"previous"] * 3)
+                payload = pdf_payload(PAGE_ONE, PAGE_TWO)
+                exporter.render_pdf_with_browser(source, pdf, email_chart_dir=charts)
+                self.assertEqual(pdf.read_bytes(), payload)
+                self.assertEqual({f.name: f.read_bytes() for f in charts.iterdir()},
+                                 {"email_chart_scatter.png": b"new scatter", "email_chart_drivers.png": b"new drivers"})
 
     def test_printed_edition_must_contain_all_four_issued_group_rows(self):
         names = ("基线模型", "近期拟合模型", "公式估计＋模型纠错")
