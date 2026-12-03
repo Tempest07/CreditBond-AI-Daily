@@ -226,7 +226,7 @@ def send_with_resend(api_key: str, payload: dict) -> dict:
     if os.environ.get("CREDITBOND_REISSUE_MAIN_RUN") == "47061485356":
         if issue != "2026_12_03" or {item["content_id"] for item in payload["attachments"] if "content_id" in item} != set(CHARTS.values()):
             raise ValueError("本次补发须为 12 月 3 日的验收原件，并包含三张 CID 图。")
-        idempotency_key = "creditbond-supplement/2026-12-03/47061485356"
+        idempotency_key = "creditbond-supplement/2026-12-03/47061485356/updated-to"
     request = urllib.request.Request(
         RESEND_ENDPOINT,
         data=data,

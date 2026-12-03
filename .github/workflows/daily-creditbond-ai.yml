@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
     inputs:
       issue:
-        description: "Send the authorized 2026-12-03 multi-model supplement from main run 47061485356"
+        description: "Send issue 47061485356 once to the updated RESEND_TO list"
         required: true
         type: string
 concurrency:
@@ -13,7 +13,7 @@ jobs:
   daily-report:
     if: >-
       github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/ops/reissue-scheme-b-20261203' &&
-      github.actor == 'Tempest07' && github.run_attempt == '1' && inputs.issue == '47061485356'
+      github.actor == 'Tempest07' && github.run_attempt == '1' && inputs.issue == '47061485356-updated-to'
     runs-on: windows-latest
     timeout-minutes: 45
     permissions:
@@ -267,6 +267,6 @@ jobs:
         if: always() && !cancelled()
         uses: actions/upload-artifact@v4
         with:
-          name: creditbond-scheme-b-supplement-47061485356
+          name: creditbond-scheme-b-updated-to-47061485356
           path: ${{ runner.temp }}/reissue-scheme-b-receipt.json
           if-no-files-found: warn
