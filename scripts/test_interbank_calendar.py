@@ -14,6 +14,15 @@ from creditbond_ai import interbank_calendar as calendar
 class InterbankCalendarTest(unittest.TestCase):
     def test_holidays_and_open_weekends(self):
         cases = {
+            "2027-10-09": "2027-10-08",
+            "2027-10-08": "2027-09-30",
+            "2027-09-26": "2027-09-24",
+            "2027-05-08": "2027-05-07",
+            "2027-02-15": "2027-02-14",
+            "2027-02-14": "2027-02-04",
+            "2027-02-01": "2027-01-31",
+            "2027-01-31": "2027-01-29",
+            "2027-01-04": "2026-12-31",
             "2026-11-30": "2026-11-27",
             "2026-11-29": "2026-11-27",
             "2026-10-07": "2026-09-30",
@@ -34,6 +43,8 @@ class InterbankCalendarTest(unittest.TestCase):
         for day, expected in cases.items():
             with self.subTest(day=day):
                 self.assertEqual(calendar.previous_interbank_trading_day(date.fromisoformat(day)), date.fromisoformat(expected))
+        self.assertEqual(calendar.interbank_session_offset(date(2026, 12, 25), 5), date(2027, 1, 4))
+        self.assertEqual(calendar.interbank_session_offset(date(2026, 12, 28), 5), date(2027, 1, 5))
 
     def test_time_of_day_and_zone(self):
         for hour, minute in [(0, 0), (7, 56), (16, 30), (23, 59)]:
@@ -42,7 +53,7 @@ class InterbankCalendarTest(unittest.TestCase):
         self.assertEqual(calendar.previous_interbank_trading_day(instant), date(2026, 11, 30))
 
     def test_unknown_range_fails_closed(self):
-        for day in [date(2013, 2, 28), date(2027, 1, 1)]:
+        for day in [date(2013, 2, 28), date(2028, 1, 1)]:
             for fn in [calendar.previous_interbank_trading_day, calendar.is_interbank_trading_day]:
                 with self.subTest(day=day, fn=fn), self.assertRaises(calendar.InterbankCalendarError):
                     fn(day)
@@ -51,13 +62,13 @@ class InterbankCalendarTest(unittest.TestCase):
         with self.assertRaises(TypeError):
             calendar.previous_interbank_trading_day("2026-11-30")
         with self.assertRaises(calendar.InterbankCalendarError):
-            calendar.interbank_trading_days(date(2026, 12, 31), date(2027, 1, 3))
+            calendar.interbank_trading_days(date(2027, 12, 31), date(2028, 1, 3))
 
     def test_contiguous_verified_source_and_training_range(self):
         with calendar._CALENDAR_FILE.open(encoding="utf-8") as stream:
             records = list(csv.DictReader(stream))
-        self.assertEqual(len(records), 5054)
-        self.assertEqual(sum(row["open"] == "1" for row in records), 3460)
+        self.assertEqual(len(records), 5419)
+        self.assertEqual(sum(row["open"] == "1" for row in records), 3708)
         start = date(2013, 3, 1)
         previous = None
         for i, row in enumerate(records):

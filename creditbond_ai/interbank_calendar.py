@@ -1,11 +1,15 @@
 """Verified mainland interbank cash-bond sessions for dating a Beijing report.
 
-The packaged calendar records every civil day from 2013-03-01 to 2026-12-31.
+The packaged calendar records every civil day from 2013-03-01 to 2027-12-31.
 The date-level source and its supporting documents are archived in
 outputs/creditbond_20261128_hit_curve/sources.json. Sources include the CFETS
 RMB calendar, Bond Connect's CIBM calendar and the year-end cash-bond notices.
 The CFETS 2026 bond-market notice is available at
 https://www.chinamoney.com.cn/chinese/rdgz/20251219/3254572.html .
+The 2027 schedule follows the official State Council holiday notice
+(国办发明电〔2026〕10号, 2026-11-05) under CIBM adjusted-workday conventions
+and should be cross-checked once CFETS publishes its formal 2027 RMB
+bond-market notice.
 Through 2026-11-27 the sessions also match the actual dates of all four
 ChinaBond yield-curve series.
 """
@@ -21,7 +25,7 @@ from pathlib import Path
 
 _CALENDAR_FILE = Path(__file__).absolute().parents[1] / "configs" / "interbank_trading_calendar.csv"
 # Hash of UTF-8 text with LF line endings, independent of checkout line endings.
-_CALENDAR_SHA256 = "2df7fce7ce7e10a1a2223202a4607423867bc558c1245f8f201930e96275eb7c"
+_CALENDAR_SHA256 = "586e49c22d86d73bd6d61f219058f9aab46221c003f9ee15975007ba8e2fb582"
 _BEIJING = timezone(timedelta(hours=8))
 
 
